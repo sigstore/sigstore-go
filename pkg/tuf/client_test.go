@@ -15,6 +15,7 @@
 package tuf
 
 import (
+	"context"
 	"crypto"
 	"crypto/mldsa"
 	"crypto/sha256"
@@ -29,6 +30,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sigstore/sigstore/pkg/signature"
@@ -350,6 +352,133 @@ func TestExpiredTimestamp(t *testing.T) {
 	assert.NoError(t, err)
 	// Even though ForceCache is set, we should get the new version since the cached timestamp is expired
 	assert.Equal(t, target, []byte("foo version 2"))
+}
+
+// The tests below run in a synctest bubble: the stalled download blocks on
+// the context, so the bubble's fake clock fires the deadline or the cancel as
+// soon as every goroutine is blocked, with no real waiting. If the client
+// ignored the context, the bubble would deadlock and synctest would fail the
+// test instead of hanging.
+func TestNewStopsWhenContextEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newTestRepo(t)
+		r.AddTarget("foo", []byte("foo version 1"))
+		rootJSON, err := r.roles.Root().ToBytes(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		var opt = DefaultOptions().
+			WithRepositoryBaseURL("https://testing.local").
+			WithRoot(rootJSON).
+			WithCachePath(t.TempDir()).
+			WithFetcher(&stallingRepo{testRepo: r, stall: "/timestamp.json"}).
+			WithDisableLocalCache().
+			WithContext(ctx)
+
+		_, err = New(opt)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+	})
+}
+
+func TestGetTargetStopsWhenContextEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newTestRepo(t)
+		r.AddTarget("foo", []byte("foo version 1"))
+		rootJSON, err := r.roles.Root().ToBytes(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var opt = DefaultOptions().
+			WithRepositoryBaseURL("https://testing.local").
+			WithRoot(rootJSON).
+			WithCachePath(t.TempDir()).
+			WithFetcher(&stallingRepo{testRepo: r, stall: "/targets/"}).
+			WithDisableLocalCache().
+			WithContext(ctx)
+		c, err := New(opt)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		time.AfterFunc(100*time.Millisecond, cancel)
+		_, err = c.GetTarget("foo")
+		assert.ErrorIs(t, err, context.Canceled)
+	})
+}
+
+func TestFailedRefreshKeepsPreviousUpdater(t *testing.T) {
+	r := newTestRepo(t)
+	r.AddTarget("foo", []byte("foo version 1"))
+	rootJSON, err := r.roles.Root().ToBytes(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f := &failingRepo{testRepo: r, fail: "/timestamp.json"}
+	var opt = DefaultOptions().
+		WithRepositoryBaseURL("https://testing.local").
+		WithRoot(rootJSON).
+		WithCachePath(t.TempDir()).
+		WithFetcher(f).
+		WithDisableLocalCache()
+	c, err := New(opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f.failing.Store(true)
+	assert.Error(t, c.Refresh())
+
+	// The failed refresh must not have replaced the refreshed updater with
+	// one that was never refreshed.
+	target, err := c.GetTarget("foo")
+	assert.NoError(t, err)
+	assert.Equal(t, []byte("foo version 1"), target)
+}
+
+// failingRepo serves the test repository, except that once failing is set, a
+// download whose URL path starts with fail returns a server error.
+type failingRepo struct {
+	*testRepo
+	fail    string
+	failing atomic.Bool
+}
+
+func (f *failingRepo) DownloadFile(urlPath string, maxLength int64, timeout time.Duration) ([]byte, error) {
+	u, err := url.Parse(urlPath)
+	if err != nil {
+		return nil, err
+	}
+	if f.failing.Load() && strings.HasPrefix(u.Path, f.fail) {
+		return nil, &metadata.ErrDownloadHTTP{StatusCode: 500}
+	}
+	return f.testRepo.DownloadFile(urlPath, maxLength, timeout)
+}
+
+// stallingRepo serves the test repository, except that a download whose URL
+// path starts with stall blocks until its context is done, as a stalled
+// mirror would.
+type stallingRepo struct {
+	*testRepo
+	stall string
+}
+
+func (s *stallingRepo) DownloadFileContext(ctx context.Context, urlPath string, maxLength int64) ([]byte, error) {
+	u, err := url.Parse(urlPath)
+	if err != nil {
+		return nil, err
+	}
+	if strings.HasPrefix(u.Path, s.stall) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return s.DownloadFile(urlPath, maxLength, 0)
 }
 
 // testRepo is a basic implementation of a TUF repository for testing purposes.
