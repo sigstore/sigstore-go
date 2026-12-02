@@ -15,7 +15,10 @@
 package sign
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 
 	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
 	protocommon "github.com/sigstore/protobuf-specs/gen/pb-go/common/v1"
@@ -30,10 +33,16 @@ type Content interface {
 }
 
 type PlainData struct {
+	// Deprecated: Use DataReader instead.
 	Data []byte
+	// Streams the artifact bytes. Cannot be set together with Data.
+	DataReader io.Reader
 }
 
 func (pd *PlainData) PreAuthEncoding() []byte {
+	if pd.DataReader != nil {
+		panic("PlainData with DataReader does not support PreAuthEncoding")
+	}
 	return pd.Data
 }
 
@@ -57,6 +66,19 @@ type DSSEData struct {
 func (d *DSSEData) PreAuthEncoding() []byte {
 	pae := fmt.Sprintf("DSSEv1 %d %s %d %s", len(d.PayloadType), d.PayloadType, len(d.Data), d.Data)
 	return []byte(pae)
+}
+
+func preAuthEncodingReader(content Content) (io.Reader, error) {
+	if pd, ok := content.(*PlainData); ok {
+		if pd.Data != nil && pd.DataReader != nil {
+			return nil, errors.New("PlainData cannot specify both Data and DataReader")
+		}
+		if pd.DataReader != nil {
+			return pd.DataReader, nil
+		}
+		return bytes.NewReader(pd.Data), nil
+	}
+	return bytes.NewReader(content.PreAuthEncoding()), nil
 }
 
 func (d *DSSEData) Bundle(bundle *protobundle.Bundle, signature, _ []byte, _ protocommon.HashAlgorithm) {

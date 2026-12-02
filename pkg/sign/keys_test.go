@@ -152,6 +152,20 @@ func Test_EphemeralKeypair(t *testing.T) {
 			assert.Nil(t, err)
 			err = verifier.VerifySignature(bytes.NewReader(signatureBytes), bytes.NewReader(dataToSign))
 			assert.Nil(t, err)
+
+			// test SignDigest
+			if tc.cryptoHash != crypto.Hash(0) {
+				digestSig, err := ephemeralKeypair.SignDigest(ctx, digest)
+				assert.NoError(t, err)
+				err = verifier.VerifySignature(bytes.NewReader(digestSig), bytes.NewReader(dataToSign))
+				assert.NoError(t, err)
+
+				_, err = ephemeralKeypair.SignDigest(ctx, []byte("short"))
+				assert.Error(t, err)
+			} else {
+				_, err = ephemeralKeypair.SignDigest(ctx, make([]byte, 32))
+				assert.Error(t, err)
+			}
 		})
 	}
 
