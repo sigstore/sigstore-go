@@ -15,19 +15,25 @@
 package sign
 
 import (
+	"bytes"
 	"context"
 	"crypto"
-	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/iotest"
 	"time"
 
+	protocommon "github.com/sigstore/protobuf-specs/gen/pb-go/common/v1"
 	"github.com/sigstore/sigstore-go/pkg/root"
 	"github.com/sigstore/sigstore/pkg/cryptoutils"
 	"github.com/sigstore/sigstore/pkg/signature"
+	"github.com/sigstore/sigstore/pkg/signature/options"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
@@ -67,9 +73,9 @@ func (*nonExpiringVerifier) ValidAtTime(_ time.Time) bool {
 	return true
 }
 
-func trustedPublicKeyMaterial(pk crypto.PublicKey) *root.TrustedPublicKeyMaterial {
+func trustedPublicKeyMaterial(pk crypto.PublicKey, opts ...signature.LoadOption) *root.TrustedPublicKeyMaterial {
 	return root.NewTrustedPublicKeyMaterial(func(string) (root.TimeConstrainedVerifier, error) {
-		verifier, err := signature.LoadECDSAVerifier(pk.(*ecdsa.PublicKey), crypto.SHA256)
+		verifier, err := signature.LoadDefaultVerifier(pk, opts...)
 		if err != nil {
 			return nil, err
 		}
@@ -175,4 +181,83 @@ func Test_BundleTransportAndContext(t *testing.T) {
 			assert.Equal(t, []any{"caller"}, rekorTransport.values)
 		})
 	}
+}
+
+func Test_Bundle_DataReader(t *testing.T) {
+	algs := []struct {
+		name     string
+		alg      protocommon.PublicKeyDetails
+		loadOpts []signature.LoadOption
+	}{
+		{"ECDSA P-256", protocommon.PublicKeyDetails_PKIX_ECDSA_P256_SHA_256, nil},
+		{"ECDSA P-384", protocommon.PublicKeyDetails_PKIX_ECDSA_P384_SHA_384, nil},
+		{"Ed25519ph", protocommon.PublicKeyDetails_PKIX_ED25519_PH, []signature.LoadOption{options.WithED25519ph()}},
+	}
+
+	payload := []byte("streaming payload content")
+	for _, tc := range algs {
+		t.Run(tc.name, func(t *testing.T) {
+			kp, err := NewEphemeralKeypair(&EphemeralKeypairOptions{Algorithm: tc.alg})
+			require.NoError(t, err)
+
+			b, err := Bundle(&PlainData{DataReader: bytes.NewReader(payload)}, kp, BundleOptions{
+				TrustedRoot: trustedPublicKeyMaterial(kp.GetPublicKey(), tc.loadOpts...),
+			})
+			require.NoError(t, err)
+			require.NotNil(t, b.GetMessageSignature())
+		})
+	}
+
+	t.Run("pure Ed25519 falls back to buffering", func(t *testing.T) {
+		kp, err := NewEphemeralKeypair(&EphemeralKeypairOptions{Algorithm: protocommon.PublicKeyDetails_PKIX_ED25519})
+		require.NoError(t, err)
+
+		b, err := Bundle(&PlainData{DataReader: bytes.NewReader(payload)}, kp, BundleOptions{})
+		require.NoError(t, err)
+		require.NotNil(t, b.GetMessageSignature())
+
+		verifier, err := signature.LoadED25519Verifier(kp.GetPublicKey().(ed25519.PublicKey))
+		require.NoError(t, err)
+		err = verifier.VerifySignature(bytes.NewReader(b.GetMessageSignature().GetSignature()), bytes.NewReader(payload))
+		require.NoError(t, err)
+	})
+
+	t.Run("empty DataReader", func(t *testing.T) {
+		kp, err := NewEphemeralKeypair(nil)
+		require.NoError(t, err)
+
+		b, err := Bundle(&PlainData{DataReader: bytes.NewReader(nil)}, kp, BundleOptions{
+			TrustedRoot: trustedPublicKeyMaterial(kp.GetPublicKey()),
+		})
+		require.NoError(t, err)
+		emptySum := sha256.Sum256(nil)
+		assert.Equal(t, emptySum[:], b.GetMessageSignature().GetMessageDigest().GetDigest())
+	})
+
+	t.Run("reader error is propagated", func(t *testing.T) {
+		kp, err := NewEphemeralKeypair(nil)
+		require.NoError(t, err)
+
+		_, err = Bundle(&PlainData{DataReader: iotest.ErrReader(assert.AnError)}, kp, BundleOptions{})
+		require.ErrorIs(t, err, assert.AnError)
+	})
+
+	t.Run("legacy keypair without DigestKeypair", func(t *testing.T) {
+		ephemeral, err := NewEphemeralKeypair(nil)
+		require.NoError(t, err)
+		kp := struct{ Keypair }{ephemeral}
+		opts := BundleOptions{TrustedRoot: trustedPublicKeyMaterial(ephemeral.GetPublicKey())}
+
+		b, err := Bundle(&PlainData{Data: payload}, kp, opts)
+		require.NoError(t, err)
+		require.NotNil(t, b.GetMessageSignature())
+
+		b, err = Bundle(&DSSEData{Data: payload, PayloadType: "text/plain"}, kp, BundleOptions{})
+		require.NoError(t, err)
+		require.NotNil(t, b.GetDsseEnvelope())
+
+		b, err = Bundle(&PlainData{DataReader: bytes.NewReader(payload)}, kp, opts)
+		require.NoError(t, err)
+		require.NotNil(t, b.GetMessageSignature())
+	})
 }

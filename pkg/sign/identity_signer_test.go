@@ -358,4 +358,12 @@ func TestIdentityBundle_TrustedRoot(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NotNil(t, b)
+
+	// 4. PlainData with DataReader
+	b, err = IdentityBundle(&PlainData{DataReader: bytes.NewReader([]byte("hello world"))}, &PublicKeyCredential{Keypair: keypair}, IdentityBundleOptions{
+		TransparencyLog: tlog,
+		TrustedRoot:     tm,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, b)
 }
