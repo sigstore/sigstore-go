@@ -65,31 +65,41 @@ func usage() {
 }
 
 func main() {
-	var content sign.Content
-
-	data, err := os.ReadFile(flag.Arg(0))
-	if err != nil {
+	if err := run(); err != nil {
 		log.Fatal(err)
 	}
+}
+
+func run() error {
+	var content sign.Content
 
 	if *intoto {
+		data, err := os.ReadFile(flag.Arg(0))
+		if err != nil {
+			return err
+		}
 		content = &sign.DSSEData{
 			Data:        data,
 			PayloadType: "application/vnd.in-toto+json",
 		}
 	} else {
+		artifactFile, err := os.Open(flag.Arg(0))
+		if err != nil {
+			return err
+		}
+		defer artifactFile.Close()
 		content = &sign.PlainData{
-			Data: data,
+			DataReader: artifactFile,
 		}
 	}
 
 	keypair, err := sign.NewEphemeralKeypair(nil)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 	publicKeyPem, err := keypair.GetPublicKeyPem()
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 	fmt.Printf("Using public key:\n\n%s\n\n", publicKeyPem)
 
@@ -112,7 +122,7 @@ func main() {
 		}
 		stagingTUFClient, err = tuf.New(tufOptions)
 		if err != nil {
-			log.Fatal(err)
+			return err
 		}
 	}
 
@@ -122,20 +132,20 @@ func main() {
 	if trustedrootPath != "" {
 		opts.TrustedRoot, err = root.NewTrustedRootFromPath(trustedrootPath)
 		if err != nil {
-			log.Fatal(err)
+			return err
 		}
 	} else if signingconfigPath == "" {
 		// Get staging trusted_root.json by default
 		opts.TrustedRoot, err = root.GetTrustedRoot(stagingTUFClient)
 		if err != nil {
-			log.Fatal(err)
+			return err
 		}
 	}
 
 	if signingconfigPath != "" {
 		signingConfig, err = root.NewSigningConfigFromPath(signingconfigPath)
 		if err != nil {
-			log.Fatal(err)
+			return err
 		}
 	} else {
 		// Note to developers: When fetching services from the public-good instance's
@@ -146,14 +156,14 @@ func main() {
 		// root.SelectService.
 		signingConfig, err = root.GetSigningConfig(stagingTUFClient)
 		if err != nil {
-			log.Fatal(err)
+			return err
 		}
 	}
 
 	if *idToken != "" {
 		fulcioService, err := root.SelectService(signingConfig.FulcioCertificateAuthorityURLs(), sign.FulcioAPIVersions, time.Now())
 		if err != nil {
-			log.Fatal(err)
+			return err
 		}
 		fulcioOpts := &sign.FulcioOptions{
 			BaseURL: fulcioService.URL,
@@ -168,11 +178,11 @@ func main() {
 		block, _ := pem.Decode([]byte(publicKeyPem))
 		pubKey, err := x509.ParsePKIXPublicKey(block.Bytes)
 		if err != nil {
-			log.Fatal(err)
+			return err
 		}
 		verifier, err := signature.LoadVerifier(pubKey, crypto.SHA256)
 		if err != nil {
-			log.Fatal(err)
+			return err
 		}
 		key := root.NewExpiringKey(verifier, time.Time{}, time.Time{})
 		keyTrustedMaterial := root.NewTrustedPublicKeyMaterial(func(_ string) (root.TimeConstrainedVerifier, error) {
@@ -189,7 +199,7 @@ func main() {
 		tsaServices, err := root.SelectServices(signingConfig.TimestampAuthorityURLs(),
 			signingConfig.TimestampAuthorityURLsConfig(), sign.TimestampAuthorityAPIVersions, time.Now())
 		if err != nil {
-			log.Fatal(err)
+			return err
 		}
 		for _, tsaService := range tsaServices {
 			tsaOpts := &sign.TimestampAuthorityOptions{
@@ -205,7 +215,7 @@ func main() {
 		rekorServices, err := root.SelectServices(signingConfig.RekorLogURLs(),
 			signingConfig.RekorLogURLsConfig(), sign.RekorAPIVersions, time.Now())
 		if err != nil {
-			log.Fatal(err)
+			return err
 		}
 		for _, rekorService := range rekorServices {
 			rekorOpts := &sign.RekorOptions{
@@ -220,15 +230,16 @@ func main() {
 
 	bundle, err := sign.Bundle(content, keypair, opts)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 
 	bundleJSON, err := protojson.Marshal(bundle)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 
 	fmt.Println(string(bundleJSON))
+	return nil
 }
 
 type verifyTrustedMaterial struct {
