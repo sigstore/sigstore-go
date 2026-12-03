@@ -16,12 +16,14 @@ package verify
 
 import (
 	"bytes"
+	"crypto"
+	"crypto/ed25519"
 	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
+	"io"
 	"testing"
 	"time"
 
@@ -142,6 +144,18 @@ func TestNewKeyVerifier(t *testing.T) {
 	assert.ErrorIs(t, err, errNotImplemented)
 }
 
+type stubPubKeyVerifier struct {
+	pub crypto.PublicKey
+}
+
+func (s *stubPubKeyVerifier) PublicKey(_ ...signature.PublicKeyOption) (crypto.PublicKey, error) {
+	return s.pub, nil
+}
+
+func (s *stubPubKeyVerifier) VerifySignature(_, _ io.Reader, _ ...signature.VerifyOption) error {
+	return assert.AnError
+}
+
 func TestIdentityVerifier_Verify_Success_PublicKey(t *testing.T) {
 	logPrivKey, err := mldsa.GenerateKey(mldsa.MLDSA44())
 	require.NoError(t, err)
@@ -153,22 +167,17 @@ func TestIdentityVerifier_Verify_Success_PublicKey(t *testing.T) {
 	artifactDigest := sha256.Sum256(artifactBytes)
 	msgHash := sha256.Sum256(artifactDigest[:])
 
-	prehashedData := append([]byte("c2sp.org/identity-transparency/v1\x00"), msgHash[:]...)
-	artifactSig, err := artifactPrivKey.Sign(rand.Reader, prehashedData, nil)
+	rawPubKey := artifactPrivKey.PublicKey().Bytes()
+	leafOwnerHash := sha256.Sum256(rawPubKey)
+	leafPrefix := computeIdentityLeafPrefix(identityReceiptTypeMLDSA44, leafOwnerHash, msgHash, nil)
+	payload := computeIdentitySignaturePayload(leafPrefix)
+	artifactSig, err := artifactPrivKey.Sign(rand.Reader, payload, nil)
 	require.NoError(t, err)
 
 	receiptDigest := sha256.Sum256(artifactSig)
 
-	pubKeyBytes, err := x509.MarshalPKIXPublicKey(artifactPrivKey.Public())
-	require.NoError(t, err)
-	rot := append([]byte("ML-DSA-44"), pubKeyBytes...)
-	rootOfTrustHash := sha256.Sum256(rot)
-
-	leafHash := []byte{0x01}
-	leafHash = append(leafHash, rootOfTrustHash[:]...)
-	leafHash = append(leafHash, msgHash[:]...)
-	leafHash = append(leafHash, receiptDigest[:]...)
-	computedLeafHash := rfc6962.DefaultHasher.HashLeaf(leafHash)
+	leaf := append(append([]byte(nil), leafPrefix...), receiptDigest[:]...)
+	computedLeafHash := rfc6962.DefaultHasher.HashLeaf(leaf)
 
 	checkpointBytes := buildSignedCheckpoint(t, logPrivKey, origin, 1, computedLeafHash)
 	tlogProof := proof.TLogProof{
@@ -216,6 +225,84 @@ func TestIdentityVerifier_Verify_Success_PublicKey(t *testing.T) {
 	_, err = verifier.Verify(entity, NewPolicy(WithArtifactDigest("sha256", []byte("short")), WithKey()))
 	assert.ErrorContains(t, err, "IdentityVerifier requires a 32-byte sha256 artifact digest")
 
+	// Multi-key TrustedMaterial skips nil, typed-nil, uninitialized, non-ML-DSA, ML-DSA-65,
+	// and non-matching ML-DSA-44 verifiers before verifying with the matching key.
+	edPub, _, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	edVerifier, err := signature.LoadVerifier(edPub, 0)
+	require.NoError(t, err)
+	mldsa65Priv, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	require.NoError(t, err)
+	mldsa65Verifier, err := signature.LoadVerifier(mldsa65Priv.Public(), 0)
+	require.NoError(t, err)
+	otherPrivKey, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	require.NoError(t, err)
+	otherVerifier, err := signature.LoadVerifier(otherPrivKey.Public(), 0)
+	require.NoError(t, err)
+	var typedNilMLDSA *mldsa.PublicKey
+
+	multiKeyVerifier, err := NewIdentityVerifier(&mockIdentityTrustedMaterial{
+		rekorLog: tm.rekorLog,
+		verifiers: []root.TimeConstrainedVerifier{
+			nil,
+			root.NewExpiringKey(&stubPubKeyVerifier{pub: typedNilMLDSA}, time.Time{}, time.Time{}),
+			root.NewExpiringKey(&stubPubKeyVerifier{pub: &mldsa.PublicKey{}}, time.Time{}, time.Time{}),
+			root.NewExpiringKey(edVerifier, time.Time{}, time.Time{}),
+			root.NewExpiringKey(mldsa65Verifier, time.Time{}, time.Time{}),
+			root.NewExpiringKey(otherVerifier, time.Time{}, time.Time{}),
+			root.NewExpiringKey(artifactVerifier, time.Time{}, time.Time{}),
+		},
+	})
+	require.NoError(t, err)
+	res, err = multiKeyVerifier.Verify(entity, NewPolicy(WithArtifact(bytes.NewReader(artifactBytes)), WithKey()))
+	require.NoError(t, err)
+	assert.True(t, res.Verified)
+
+	// Invalid signature lengths (short and oversized) are rejected before key lookup
+	shortSigEntity := &mockVerifiableEntity{
+		tlogProof:   tlogProof.Marshal(),
+		artifactSig: []byte("short-sig"),
+	}
+	_, err = verifier.Verify(shortSigEntity, NewPolicy(WithArtifact(bytes.NewReader(artifactBytes)), WithKey()))
+	assert.ErrorContains(t, err, "invalid ML-DSA-44 signature length")
+
+	oversizedSigEntity := &mockVerifiableEntity{
+		tlogProof:   tlogProof.Marshal(),
+		artifactSig: make([]byte, mldsa.MLDSA44().SignatureSize()+1),
+	}
+	_, err = verifier.Verify(oversizedSigEntity, NewPolicy(WithArtifact(bytes.NewReader(artifactBytes)), WithKey()))
+	assert.ErrorContains(t, err, "invalid ML-DSA-44 signature length")
+
+	// Signature over wrong ReceiptType is rejected
+	wrongReceiptPrefix := computeIdentityLeafPrefix(0x01, leafOwnerHash, msgHash, nil)
+	wrongReceiptSig, err := artifactPrivKey.Sign(rand.Reader, computeIdentitySignaturePayload(wrongReceiptPrefix), nil)
+	require.NoError(t, err)
+	_, err = verifier.Verify(&mockVerifiableEntity{
+		tlogProof:   tlogProof.Marshal(),
+		artifactSig: wrongReceiptSig,
+	}, NewPolicy(WithArtifact(bytes.NewReader(artifactBytes)), WithKey()))
+	assert.ErrorContains(t, err, "no matching trusted public key")
+
+	// Signature over wrong leaf owner is rejected
+	otherOwnerHash := sha256.Sum256(otherPrivKey.PublicKey().Bytes())
+	wrongOwnerPrefix := computeIdentityLeafPrefix(identityReceiptTypeMLDSA44, otherOwnerHash, msgHash, nil)
+	wrongOwnerSig, err := artifactPrivKey.Sign(rand.Reader, computeIdentitySignaturePayload(wrongOwnerPrefix), nil)
+	require.NoError(t, err)
+	_, err = verifier.Verify(&mockVerifiableEntity{
+		tlogProof:   tlogProof.Marshal(),
+		artifactSig: wrongOwnerSig,
+	}, NewPolicy(WithArtifact(bytes.NewReader(artifactBytes)), WithKey()))
+	assert.ErrorContains(t, err, "no matching trusted public key")
+
+	// Signature produced with non-empty ML-DSA context string is rejected
+	nonEmptyCtxSig, err := artifactPrivKey.Sign(rand.Reader, payload, &mldsa.Options{Context: "non-empty"})
+	require.NoError(t, err)
+	_, err = verifier.Verify(&mockVerifiableEntity{
+		tlogProof:   tlogProof.Marshal(),
+		artifactSig: nonEmptyCtxSig,
+	}, NewPolicy(WithArtifact(bytes.NewReader(artifactBytes)), WithKey()))
+	assert.ErrorContains(t, err, "no matching trusted public key")
+
 	// WithContext on a context-less bundle fails
 	ctxDigest := sha256.Sum256([]byte("expected-context"))
 	_, err = verifier.Verify(entity, NewPolicy(WithArtifact(bytes.NewReader(artifactBytes)), WithKey(), WithContext(ctxDigest[:])))
@@ -232,17 +319,13 @@ func TestIdentityVerifier_Verify_Success_PublicKey(t *testing.T) {
 	_, ctxHashes, err := computeContextClaimHashes(extraClaims)
 	require.NoError(t, err)
 
-	ctxPrehashedData := append([]byte("c2sp.org/identity-transparency/v1\x00"), msgHash[:]...)
-	ctxPrehashedData = append(ctxPrehashedData, ctxHashes...)
-	ctxSig, err := artifactPrivKey.Sign(rand.Reader, ctxPrehashedData, nil)
+	ctxLeafPrefix := computeIdentityLeafPrefix(identityReceiptTypeMLDSA44, leafOwnerHash, msgHash, ctxHashes)
+	ctxPayload := computeIdentitySignaturePayload(ctxLeafPrefix)
+	ctxSig, err := artifactPrivKey.Sign(rand.Reader, ctxPayload, nil)
 	require.NoError(t, err)
 	ctxReceiptDigest := sha256.Sum256(ctxSig)
 
-	ctxLeaf := []byte{0x01}
-	ctxLeaf = append(ctxLeaf, rootOfTrustHash[:]...)
-	ctxLeaf = append(ctxLeaf, msgHash[:]...)
-	ctxLeaf = append(ctxLeaf, ctxHashes...)
-	ctxLeaf = append(ctxLeaf, ctxReceiptDigest[:]...)
+	ctxLeaf := append(append([]byte(nil), ctxLeafPrefix...), ctxReceiptDigest[:]...)
 	ctxLeafHash := rfc6962.DefaultHasher.HashLeaf(ctxLeaf)
 
 	ctxProof := proof.TLogProof{
@@ -292,7 +375,7 @@ func TestIdentityVerifier_Verify_Success_OIDC(t *testing.T) {
 	artifactBytes := []byte("artifact")
 	artifactDigest := sha256.Sum256(artifactBytes)
 	msgHash := sha256.Sum256(artifactDigest[:])
-	var receiptDigest [32]byte
+	receiptDigest := sha256.Sum256(nil)
 
 	extraData := []byte(
 		"issuer:https://example.com\n" +
@@ -305,14 +388,10 @@ func TestIdentityVerifier_Verify_Success_OIDC(t *testing.T) {
 	require.NoError(t, err)
 	contextHashes := computeOIDCClaimHashes(extraClaims)
 
-	rootOfTrustHash := sha256.Sum256([]byte("https://example.com"))
-
-	leafHash := []byte{0x01}
-	leafHash = append(leafHash, rootOfTrustHash[:]...)
-	leafHash = append(leafHash, msgHash[:]...)
-	leafHash = append(leafHash, contextHashes...)
-	leafHash = append(leafHash, receiptDigest[:]...)
-	computedLeafHash := rfc6962.DefaultHasher.HashLeaf(leafHash)
+	leafOwnerHash := sha256.Sum256([]byte("https://example.com"))
+	leafPrefix := computeIdentityLeafPrefix(identityReceiptTypeNull, leafOwnerHash, msgHash, contextHashes)
+	leaf := append(append([]byte(nil), leafPrefix...), receiptDigest[:]...)
+	computedLeafHash := rfc6962.DefaultHasher.HashLeaf(leaf)
 
 	checkpointBytes := buildSignedCheckpoint(t, logPrivKey, origin, 1, computedLeafHash)
 	tlogProof := proof.TLogProof{
@@ -423,21 +502,17 @@ func TestIdentityVerifier_Verify_Success_DSSE(t *testing.T) {
 	pae := dsse.PAE(payloadType, stmtBytes)
 	paeDigest := sha256.Sum256(pae)
 	msgHash := sha256.Sum256(paeDigest[:])
-	var receiptDigest [32]byte
+	receiptDigest := sha256.Sum256(nil)
 
 	extraData := []byte("issuer:https://example.com\nidentity:foo@bar.com")
 	extraClaims, err := parseExtraData(extraData)
 	require.NoError(t, err)
 	contextHashes := computeOIDCClaimHashes(extraClaims)
 
-	rootOfTrustHash := sha256.Sum256([]byte("https://example.com"))
-
-	leafHash := []byte{0x01}
-	leafHash = append(leafHash, rootOfTrustHash[:]...)
-	leafHash = append(leafHash, msgHash[:]...)
-	leafHash = append(leafHash, contextHashes...)
-	leafHash = append(leafHash, receiptDigest[:]...)
-	computedLeafHash := rfc6962.DefaultHasher.HashLeaf(leafHash)
+	leafOwnerHash := sha256.Sum256([]byte("https://example.com"))
+	leafPrefix := computeIdentityLeafPrefix(identityReceiptTypeNull, leafOwnerHash, msgHash, contextHashes)
+	leaf := append(append([]byte(nil), leafPrefix...), receiptDigest[:]...)
+	computedLeafHash := rfc6962.DefaultHasher.HashLeaf(leaf)
 
 	checkpointBytes := buildSignedCheckpoint(t, logPrivKey, origin, 1, computedLeafHash)
 	tlogProof := proof.TLogProof{

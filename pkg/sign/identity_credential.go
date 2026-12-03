@@ -18,11 +18,11 @@ import (
 	"context"
 	"crypto/mldsa"
 	"crypto/sha256"
-	"crypto/x509"
 	"errors"
 	"fmt"
 
 	pbrekor "github.com/sigstore/rekor-tiles/v2/pkg/generated/protobuf"
+	"github.com/sigstore/sigstore/pkg/cryptoutils"
 )
 
 // IdentityCredential represents credentials submitted to the transparency log.
@@ -58,14 +58,14 @@ func (c *OIDCCredential) ToIdentityRequestV001(_ context.Context, messageDigest 
 }
 
 // PublicKeyCredential authenticates to the transparency log using a public key and
-// domain-separated signature over the artifact digest and optional context.
+// domain-separated signature over the identity leaf prefix.
 type PublicKeyCredential struct {
 	Keypair Keypair
 	// Context is an optional 32-byte SHA-256 digest bound into the signature and log entry.
 	Context []byte
 }
 
-// ToIdentityRequestV001 signs the domain-separated message digest and optional context and constructs an IdentityRequestV001.
+// ToIdentityRequestV001 signs the domain-separated identity leaf prefix and constructs an IdentityRequestV001.
 func (c *PublicKeyCredential) ToIdentityRequestV001(ctx context.Context, messageDigest []byte) (*pbrekor.IdentityRequestV001, error) {
 	if c.Keypair == nil {
 		return nil, errors.New("keypair must not be nil")
@@ -79,25 +79,30 @@ func (c *PublicKeyCredential) ToIdentityRequestV001(ctx context.Context, message
 
 	pubKey := c.Keypair.GetPublicKey()
 	mldsaKey, ok := pubKey.(*mldsa.PublicKey)
-	if !ok || mldsaKey.Parameters() != mldsa.MLDSA44() {
+	if !ok {
+		return nil, errors.New("public key must be an ML-DSA-44 key")
+	}
+	params, err := cryptoutils.ValidateMLDSAPublicKey(mldsaKey)
+	if err != nil || params != mldsa.MLDSA44() {
 		return nil, errors.New("public key must be an ML-DSA-44 key")
 	}
 
-	pubKeyBytes, err := x509.MarshalPKIXPublicKey(pubKey)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal public key: %w", err)
-	}
+	rawPubKey := mldsaKey.Bytes()
 
-	prehashedData := identitySigningPayload(messageDigest, c.Context)
-	sig, _, err := c.Keypair.SignData(ctx, prehashedData)
+	payload := identitySigningPayload(identityReceiptTypeMLDSA44, rawPubKey, messageDigest, c.Context)
+	sig, _, err := c.Keypair.SignData(ctx, payload)
 	if err != nil {
 		return nil, fmt.Errorf("failed to sign data: %w", err)
+	}
+	if len(sig) != mldsa.MLDSA44().SignatureSize() {
+		return nil, fmt.Errorf("signature must be %d bytes for ML-DSA-44, got %d bytes", mldsa.MLDSA44().SignatureSize(), len(sig))
 	}
 
 	return &pbrekor.IdentityRequestV001{
 		Credential: &pbrekor.IdentityRequestV001_PublicKey{
 			PublicKey: &pbrekor.PublicKeyCredential{
-				PublicKey: pubKeyBytes,
+				PublicKey: rawPubKey,
+				Algorithm: pbrekor.PublicKeyCredential_ML_DSA_44,
 				Signature: sig,
 				Context:   c.Context,
 			},
@@ -107,14 +112,27 @@ func (c *PublicKeyCredential) ToIdentityRequestV001(ctx context.Context, message
 }
 
 const (
-	identityTransparencyDomainSeparator = "c2sp.org/identity-transparency/v1\x00"
+	identityTransparencyDomainSeparator = "c2sp.org/identity-transparency"
+	identityLeafVersion                 = byte(0x01)
+	identityReceiptTypeMLDSA44          = byte(0x02)
 	contextClaimKey                     = "context"
 )
 
-// identitySigningPayload constructs c2sp.org/identity-transparency/v1 || 0x00 || SHA256(messageDigest) [|| SHA256(SHA256("context")) || SHA256(context)].
-func identitySigningPayload(messageDigest, ctxDigest []byte) []byte {
+// identitySigningPayload constructs:
+// "c2sp.org/identity-transparency" || 0x00 || 0x01 || ReceiptType ||
+// SHA256(rawPubKey) || SHA256(messageDigest) [|| SHA256(SHA256("context")) || SHA256(context)].
+func identitySigningPayload(receiptType byte, rawPubKey, messageDigest, ctxDigest []byte) []byte {
+	leafOwnerHash := sha256.Sum256(rawPubKey)
 	doubleHash := sha256.Sum256(messageDigest)
-	payload := append([]byte(identityTransparencyDomainSeparator), doubleHash[:]...)
+	capacity := len(identityTransparencyDomainSeparator) + 1 + 2 + 2*sha256.Size
+	if len(ctxDigest) > 0 {
+		capacity += 2 * sha256.Size
+	}
+	payload := make([]byte, 0, capacity)
+	payload = append(payload, identityTransparencyDomainSeparator...)
+	payload = append(payload, 0x00, identityLeafVersion, receiptType)
+	payload = append(payload, leafOwnerHash[:]...)
+	payload = append(payload, doubleHash[:]...)
 	if len(ctxDigest) > 0 {
 		k1 := sha256.Sum256([]byte(contextClaimKey))
 		kDoubleHash := sha256.Sum256(k1[:])
