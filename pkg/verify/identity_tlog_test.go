@@ -243,6 +243,13 @@ func TestParseCheckpoint_Ed25519_Rejected(t *testing.T) {
 
 	_, _, err = parseCheckpoint(checkpointBytes, origin, verifier)
 	assert.ErrorContains(t, err, "checkpoint public key must be an ML-DSA-44 key")
+
+	var typedNilMLDSA *mldsa.PublicKey
+	_, _, err = parseCheckpoint(checkpointBytes, origin, &stubPubKeyVerifier{pub: typedNilMLDSA})
+	assert.ErrorContains(t, err, "checkpoint public key must be an ML-DSA-44 key")
+
+	_, _, err = parseCheckpoint(checkpointBytes, origin, &stubPubKeyVerifier{pub: &mldsa.PublicKey{}})
+	assert.ErrorContains(t, err, "checkpoint public key must be an ML-DSA-44 key")
 }
 
 func TestParseCheckpoint_InvalidSignature(t *testing.T) {
@@ -271,10 +278,10 @@ func TestParseCheckpoint_InvalidSignature(t *testing.T) {
 func TestVerifyIdentityCheckpoint_And_InclusionProof(t *testing.T) {
 	origin := "mock-origin"
 
-	rootOfTrustHash := sha256.Sum256([]byte("https://example.com"))
+	leafOwnerHash := sha256.Sum256([]byte("https://example.com"))
 	artifactDigest := sha256.Sum256([]byte("artifact"))
 	msgHash := sha256.Sum256(artifactDigest[:])
-	var receiptDigest [32]byte
+	receiptDigest := sha256.Sum256(nil)
 
 	extraData := []byte("issuer:https://example.com\nidentity:foo@bar.com")
 	extraClaims, err := parseExtraData(extraData)
@@ -285,12 +292,9 @@ func TestVerifyIdentityCheckpoint_And_InclusionProof(t *testing.T) {
 	contextHashes := computeOIDCClaimHashes(extraClaims)
 	require.Len(t, contextHashes, 4*sha256.Size)
 
-	leafHash := []byte{0x01}
-	leafHash = append(leafHash, rootOfTrustHash[:]...)
-	leafHash = append(leafHash, msgHash[:]...)
-	leafHash = append(leafHash, contextHashes...)
-	leafHash = append(leafHash, receiptDigest[:]...)
-	computedLeafHash := rfc6962.DefaultHasher.HashLeaf(leafHash)
+	leafPrefix := computeIdentityLeafPrefix(identityReceiptTypeNull, leafOwnerHash, msgHash, contextHashes)
+	leaf := append(append([]byte(nil), leafPrefix...), receiptDigest[:]...)
+	computedLeafHash := rfc6962.DefaultHasher.HashLeaf(leaf)
 
 	t.Run("ML-DSA-44", func(t *testing.T) {
 		privKey, err := mldsa.GenerateKey(mldsa.MLDSA44())
@@ -315,12 +319,13 @@ func TestVerifyIdentityCheckpoint_And_InclusionProof(t *testing.T) {
 		require.NotNil(t, cp)
 		require.Len(t, timestamps, 1)
 
-		err = verifyIdentityInclusionProof(tlogProof, cp, rootOfTrustHash, msgHash, contextHashes, receiptDigest)
+		err = verifyIdentityInclusionProof(tlogProof, cp, leafPrefix, receiptDigest)
 		require.NoError(t, err)
 
 		// Tampered message hash should fail inclusion proof
 		badMsgHash := sha256.Sum256([]byte("tampered"))
-		err = verifyIdentityInclusionProof(tlogProof, cp, rootOfTrustHash, badMsgHash, contextHashes, receiptDigest)
+		badLeafPrefix := computeIdentityLeafPrefix(identityReceiptTypeNull, leafOwnerHash, badMsgHash, contextHashes)
+		err = verifyIdentityInclusionProof(tlogProof, cp, badLeafPrefix, receiptDigest)
 		assert.ErrorContains(t, err, "failed to verify inclusion proof")
 
 		// Empty checkpoint should fail
