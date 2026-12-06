@@ -19,6 +19,7 @@ import (
 	"crypto/mldsa"
 	"crypto/sha256"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -289,6 +290,341 @@ func TestCache(t *testing.T) {
 	target, err = c.GetTarget("foo")
 	assert.NoError(t, err)
 	assert.Equal(t, target, []byte("foo version 3"))
+}
+
+func TestCacheValidity(t *testing.T) {
+	now := time.Now()
+
+	tests := []struct {
+		name             string
+		cacheValidity    int
+		setupCache       func(t *testing.T, r *testRepo, opt *Options, c *Client)
+		wantFreshVersion bool
+	}{
+		{
+			name:             "MaxCache reuses fresh cached metadata",
+			cacheValidity:    MaxCache,
+			wantFreshVersion: false,
+		},
+		{
+			name:          "MaxCache reuses old cached metadata",
+			cacheValidity: MaxCache,
+			setupCache: func(t *testing.T, _ *testRepo, _ *Options, c *Client) {
+				cfg, err := LoadConfig(c.configPath())
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg.LastTimestamp = now.AddDate(-10, 0, 0)
+				if err := cfg.Persist(c.configPath()); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantFreshVersion: false,
+		},
+		{
+			name:             "MaxCache-1 reuses cached metadata without overflow",
+			cacheValidity:    MaxCache - 1,
+			wantFreshVersion: false,
+		},
+		{
+			name:             "large days overflowing seconds calculation reuses cached metadata",
+			cacheValidity:    math.MaxInt/(24*60*60) + 1,
+			wantFreshVersion: false,
+		},
+		{
+			name:          "MaxCache refreshes when config file is missing",
+			cacheValidity: MaxCache,
+			setupCache: func(t *testing.T, _ *testRepo, _ *Options, c *Client) {
+				if err := os.Remove(c.configPath()); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantFreshVersion: true,
+		},
+		{
+			name:          "MaxCache refreshes when persisted timestamp is zero",
+			cacheValidity: MaxCache,
+			setupCache: func(t *testing.T, _ *testRepo, _ *Options, c *Client) {
+				cfg := &Config{}
+				if err := cfg.Persist(c.configPath()); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantFreshVersion: true,
+		},
+		{
+			name:          "large finite validity refreshes when config file is missing",
+			cacheValidity: 1_000_000,
+			setupCache: func(t *testing.T, _ *testRepo, _ *Options, c *Client) {
+				if err := os.Remove(c.configPath()); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantFreshVersion: true,
+		},
+		{
+			name:          "MaxCache refreshes when cached TUF timestamp is expired",
+			cacheValidity: MaxCache,
+			setupCache: func(t *testing.T, r *testRepo, opt *Options, _ *Client) {
+				r.SetTimestamp(now.Add(-1 * time.Second))
+				if err := r.roles.Timestamp().ToFile(filepath.Join(opt.CachePath, "testing.local", "timestamp.json"), false); err != nil {
+					t.Fatal(err)
+				}
+				// Update repo with an unexpired timestamp for the refresh.
+				r.SetTimestamp(now.AddDate(0, 0, 1))
+			},
+			wantFreshVersion: true,
+		},
+		{
+			name:             "NoCache always refreshes",
+			cacheValidity:    NoCache,
+			wantFreshVersion: true,
+		},
+		{
+			name:             "1 day validity reuses fresh cache",
+			cacheValidity:    1,
+			wantFreshVersion: false,
+		},
+		{
+			name:          "1 day validity refreshes expired cache",
+			cacheValidity: 1,
+			setupCache: func(t *testing.T, _ *testRepo, _ *Options, c *Client) {
+				cfg, err := LoadConfig(c.configPath())
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg.LastTimestamp = now.Add(-48 * time.Hour)
+				if err := cfg.Persist(c.configPath()); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantFreshVersion: true,
+		},
+		{
+			name:             "36500 days validity reuses fresh cache",
+			cacheValidity:    36500,
+			wantFreshVersion: false,
+		},
+		{
+			name:             "MaxInt32 days validity reuses fresh cache",
+			cacheValidity:    math.MaxInt32,
+			wantFreshVersion: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := newTestRepo(t)
+			r.AddTarget("foo", []byte("foo version 1"))
+			rootJSON, err := r.roles.Root().ToBytes(false)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			opt := DefaultOptions().
+				WithRepositoryBaseURL("https://testing.local").
+				WithRoot(rootJSON).
+				WithCachePath(t.TempDir()).
+				WithFetcher(r).
+				WithCacheValidity(tt.cacheValidity)
+
+			c, err := New(opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			target, err := c.GetTarget("foo")
+			assert.NoError(t, err)
+			assert.Equal(t, []byte("foo version 1"), target)
+
+			r.AddTarget("foo", []byte("foo version 2"))
+			if tt.setupCache != nil {
+				tt.setupCache(t, r, opt, c)
+			}
+
+			c, err = New(opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			target, err = c.GetTarget("foo")
+			assert.NoError(t, err)
+			if tt.wantFreshVersion {
+				assert.Equal(t, []byte("foo version 2"), target)
+			} else {
+				assert.Equal(t, []byte("foo version 1"), target)
+			}
+		})
+	}
+}
+
+func TestIsCacheValid(t *testing.T) {
+	now := time.Date(2026, 11, 20, 2, 17, 28, 0, time.UTC)
+	const nearMaxInt32Days = math.MaxInt32 - 10
+	halfNearMaxInt32 := nearMaxInt32Days / 2
+	ancientTimestamp := now.AddDate(0, 0, -halfNearMaxInt32).AddDate(0, 0, -(nearMaxInt32Days - halfNearMaxInt32))
+
+	tests := []struct {
+		name              string
+		lastTimestamp     time.Time
+		now               time.Time
+		cacheValidityDays int
+		want              bool
+	}{
+		{
+			name:              "zero cache validity",
+			lastTimestamp:     now.Add(-1 * time.Hour),
+			now:               now,
+			cacheValidityDays: NoCache,
+			want:              false,
+		},
+		{
+			name:              "negative cache validity",
+			lastTimestamp:     now.Add(-1 * time.Hour),
+			now:               now,
+			cacheValidityDays: -1,
+			want:              false,
+		},
+		{
+			name:              "zero timestamp with MaxCache",
+			lastTimestamp:     time.Time{},
+			now:               now,
+			cacheValidityDays: MaxCache,
+			want:              false,
+		},
+		{
+			name:              "zero timestamp with large finite validity",
+			lastTimestamp:     time.Time{},
+			now:               now,
+			cacheValidityDays: 1_000_000,
+			want:              false,
+		},
+		{
+			name:              "MaxCache with recent timestamp",
+			lastTimestamp:     now.Add(-1 * time.Second),
+			now:               now,
+			cacheValidityDays: MaxCache,
+			want:              true,
+		},
+		{
+			name:              "MaxCache with very old timestamp",
+			lastTimestamp:     time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC),
+			now:               now,
+			cacheValidityDays: MaxCache,
+			want:              true,
+		},
+		{
+			name:              "MaxCache-1 avoids AddDate overflow",
+			lastTimestamp:     now.Add(-1 * time.Hour),
+			now:               now,
+			cacheValidityDays: MaxCache - 1,
+			want:              true,
+		},
+		{
+			name:              "MaxInt-5 avoids 32-bit day addition overflow",
+			lastTimestamp:     now.Add(-1 * time.Hour),
+			now:               now,
+			cacheValidityDays: math.MaxInt - 5,
+			want:              true,
+		},
+		{
+			name:              "days exceeding secondsPerDay overflow threshold",
+			lastTimestamp:     now.Add(-1 * time.Hour),
+			now:               now,
+			cacheValidityDays: math.MaxInt/(24*60*60) + 1,
+			want:              true,
+		},
+		{
+			name:              "exact 1 day boundary is expired",
+			lastTimestamp:     now.AddDate(0, 0, -1),
+			now:               now,
+			cacheValidityDays: 1,
+			want:              false,
+		},
+		{
+			name:              "1 nanosecond before 1 day boundary is valid",
+			lastTimestamp:     now.AddDate(0, 0, -1).Add(time.Nanosecond),
+			now:               now,
+			cacheValidityDays: 1,
+			want:              true,
+		},
+		{
+			name:              "same timestamp is valid",
+			lastTimestamp:     now,
+			now:               now,
+			cacheValidityDays: 1,
+			want:              true,
+		},
+		{
+			name:              "future timestamp from clock skew is valid",
+			lastTimestamp:     now.Add(5 * time.Minute),
+			now:               now,
+			cacheValidityDays: 1,
+			want:              true,
+		},
+		{
+			name:              "pre-epoch non-zero timestamp expired for 1 day",
+			lastTimestamp:     time.Date(1969, 12, 31, 0, 0, 0, 0, time.UTC),
+			now:               now,
+			cacheValidityDays: 1,
+			want:              false,
+		},
+		{
+			name:              "pre-epoch non-zero timestamp valid for 100 years",
+			lastTimestamp:     time.Date(1969, 12, 31, 0, 0, 0, 0, time.UTC),
+			now:               now,
+			cacheValidityDays: 36500,
+			want:              true,
+		},
+		{
+			name:              "epoch-straddling truncation expired at 1 day",
+			lastTimestamp:     time.Date(1969, 12, 31, 0, 0, 1, 0, time.UTC),
+			now:               time.Date(1970, 1, 1, 23, 59, 59, 0, time.UTC),
+			cacheValidityDays: 1,
+			want:              false,
+		},
+		{
+			name:              "epoch-straddling truncation valid at 2 days",
+			lastTimestamp:     time.Date(1969, 12, 31, 0, 0, 1, 0, time.UTC),
+			now:               time.Date(1970, 1, 1, 23, 59, 59, 0, time.UTC),
+			cacheValidityDays: 2,
+			want:              true,
+		},
+		{
+			name:              "near-MaxInt32 elapsed span expired at exact boundary",
+			lastTimestamp:     ancientTimestamp,
+			now:               now,
+			cacheValidityDays: nearMaxInt32Days,
+			want:              false,
+		},
+		{
+			name:              "near-MaxInt32 elapsed span valid 1 day past boundary",
+			lastTimestamp:     ancientTimestamp,
+			now:               now,
+			cacheValidityDays: nearMaxInt32Days + 1,
+			want:              true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := isCacheValid(tt.lastTimestamp, tt.now, tt.cacheValidityDays)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+
+	// Verify DST calendar-day behavior when system tzdata is available.
+	if nyLoc, err := time.LoadLocation("America/New_York"); err == nil {
+		// Spring forward on 2026-03-08: 1 calendar day is 23 real hours.
+		springStart := time.Date(2026, 3, 7, 12, 0, 0, 0, nyLoc)
+		assert.True(t, isCacheValid(springStart, springStart.Add(22*time.Hour+59*time.Minute), 1))
+		assert.False(t, isCacheValid(springStart, springStart.Add(23*time.Hour), 1))
+
+		// Fall back on 2026-11-01: 1 calendar day is 25 real hours.
+		fallStart := time.Date(2026, 10, 31, 12, 0, 0, 0, nyLoc)
+		assert.True(t, isCacheValid(fallStart, fallStart.Add(24*time.Hour+30*time.Minute), 1))
+		assert.False(t, isCacheValid(fallStart, fallStart.Add(25*time.Hour), 1))
+	}
 }
 
 func TestExpiredTimestamp(t *testing.T) {

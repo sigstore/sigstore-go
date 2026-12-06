@@ -16,6 +16,7 @@ package tuf
 
 import (
 	"fmt"
+	"math"
 	"path/filepath"
 	"strings"
 	"time"
@@ -112,14 +113,44 @@ func (c *Client) loadMetadata() error {
 			cfg = &Config{}
 		}
 
-		cacheValidUntil := cfg.LastTimestamp.AddDate(0, 0, c.opts.CacheValidity)
-		if time.Now().Before(cacheValidUntil) {
+		if isCacheValid(cfg.LastTimestamp, time.Now(), c.opts.CacheValidity) {
 			// No need to update
 			return nil
 		}
 	}
 
 	return c.Refresh()
+}
+
+// isCacheValid reports whether cached metadata refreshed at lastTimestamp is
+// still within cacheValidityDays at time now.
+func isCacheValid(lastTimestamp, now time.Time, cacheValidityDays int) bool {
+	if cacheValidityDays <= 0 || lastTimestamp.IsZero() {
+		return false
+	}
+	if cacheValidityDays == MaxCache || !now.After(lastTimestamp) {
+		return true
+	}
+
+	// Guard against int/time.Time overflow in AddDate(0, 0, cacheValidityDays)
+	// on both 32-bit and 64-bit platforms when cacheValidityDays is very large.
+	// Dividing before subtracting avoids int64 overflow, and the +3 day buffer
+	// absorbs integer truncation (up to 2 days) plus DST/timezone shifts.
+	const secondsPerDay = 24 * 60 * 60
+	elapsedDays := now.Unix()/secondsPerDay - lastTimestamp.Unix()/secondsPerDay
+	if int64(cacheValidityDays) > elapsedDays+3 {
+		return true
+	}
+
+	// Avoid int overflow in time.Time.AddDate's day+days addition on 32-bit
+	// platforms when cacheValidityDays is near math.MaxInt32. Shifting by
+	// 400 Gregorian years (exact 146,097 days) is calendar- and DST-identical.
+	if cacheValidityDays > math.MaxInt-31 {
+		const daysPer400Years = 365*400 + 97
+		return now.Before(lastTimestamp.AddDate(400, 0, cacheValidityDays-daysPer400Years))
+	}
+
+	return now.Before(lastTimestamp.AddDate(0, 0, cacheValidityDays))
 }
 
 func (c *Client) configPath() string {
