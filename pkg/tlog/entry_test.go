@@ -16,9 +16,20 @@ package tlog
 
 import (
 	"bytes"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/mldsa"
+	"crypto/rand"
+	_ "crypto/sha256"
+	_ "crypto/sha512"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"testing"
+	"time"
 
+	"github.com/cyberphone/json-canonicalization/go/src/webpki.org/jsoncanonicalizer"
 	protocommon "github.com/sigstore/protobuf-specs/gen/pb-go/common/v1"
 	v1 "github.com/sigstore/protobuf-specs/gen/pb-go/rekor/v1"
 	rekortilespb "github.com/sigstore/rekor-tiles/v2/pkg/generated/protobuf"
@@ -26,7 +37,9 @@ import (
 	dsse_v001 "github.com/sigstore/rekor/pkg/types/dsse/v0.0.1"
 	hashedrekord_v001 "github.com/sigstore/rekor/pkg/types/hashedrekord/v0.0.1"
 	intoto_v002 "github.com/sigstore/rekor/pkg/types/intoto/v0.0.2"
+	"github.com/sigstore/sigstore-go/pkg/root"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 var entryBodyV2 = []byte(`{
@@ -528,6 +541,114 @@ func TestGetHashedRekordDigest(t *testing.T) {
 			assert.Equal(t, tt.wantOk, ok)
 			assert.Equal(t, tt.wantAlgorithm, gotAlgo)
 			assert.Equal(t, tt.wantDigest, gotDigest)
+		})
+	}
+}
+
+func TestVerifySET(t *testing.T) {
+	tests := []struct {
+		name     string
+		hashFunc crypto.Hash
+		setup    func(t *testing.T) (crypto.PublicKey, func([]byte) ([]byte, error))
+	}{
+		{
+			name:     "ECDSA_P256_SHA_256",
+			hashFunc: crypto.SHA256,
+			setup: func(t *testing.T) (crypto.PublicKey, func([]byte) ([]byte, error)) {
+				privKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+				require.NoError(t, err)
+				return &privKey.PublicKey, func(msg []byte) ([]byte, error) {
+					h := crypto.SHA256.New()
+					_, err := h.Write(msg)
+					if err != nil {
+						return nil, err
+					}
+					return ecdsa.SignASN1(rand.Reader, privKey, h.Sum(nil))
+				}
+			},
+		},
+		{
+			name:     "ECDSA_P384_SHA_384",
+			hashFunc: crypto.SHA384,
+			setup: func(t *testing.T) (crypto.PublicKey, func([]byte) ([]byte, error)) {
+				privKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+				require.NoError(t, err)
+				return &privKey.PublicKey, func(msg []byte) ([]byte, error) {
+					h := crypto.SHA384.New()
+					_, err := h.Write(msg)
+					if err != nil {
+						return nil, err
+					}
+					return ecdsa.SignASN1(rand.Reader, privKey, h.Sum(nil))
+				}
+			},
+		},
+		{
+			// just for interop testing
+			name:     "ML_DSA_44",
+			hashFunc: crypto.Hash(0),
+			setup: func(t *testing.T) (crypto.PublicKey, func([]byte) ([]byte, error)) {
+				privKey, err := mldsa.GenerateKey(mldsa.MLDSA44())
+				require.NoError(t, err)
+				return privKey.PublicKey(), func(msg []byte) ([]byte, error) {
+					return privKey.Sign(rand.Reader, msg, nil)
+				}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pubKey, signFn := tt.setup(t)
+
+			logID := []byte("test-rekor-log-id")
+			integratedTime := time.Unix(1700000000, 0)
+			logIndex := int64(42)
+
+			payload := RekorPayload{
+				Body:           base64.StdEncoding.EncodeToString(entryBodyV1),
+				IntegratedTime: integratedTime.Unix(),
+				LogIndex:       logIndex,
+				LogID:          hex.EncodeToString(logID),
+			}
+			contents, err := json.Marshal(payload)
+			require.NoError(t, err)
+			canonicalized, err := jsoncanonicalizer.Transform(contents)
+			require.NoError(t, err)
+
+			setSig, err := signFn(canonicalized)
+			require.NoError(t, err)
+
+			tle := &v1.TransparencyLogEntry{
+				LogIndex: logIndex,
+				LogId: &protocommon.LogId{
+					KeyId: logID,
+				},
+				KindVersion: &v1.KindVersion{
+					Kind:    "hashedrekord",
+					Version: "0.0.1",
+				},
+				IntegratedTime:    integratedTime.Unix(),
+				CanonicalizedBody: entryBodyV1,
+				InclusionPromise: &v1.InclusionPromise{
+					SignedEntryTimestamp: setSig,
+				},
+			}
+
+			entry, err := ParseTransparencyLogEntry(tle)
+			require.NoError(t, err)
+
+			verifiers := map[string]*root.TransparencyLog{
+				hex.EncodeToString(logID): {
+					PublicKey:           pubKey,
+					SignatureHashFunc:   tt.hashFunc,
+					ValidityPeriodStart: integratedTime.Add(-time.Hour),
+					ValidityPeriodEnd:   integratedTime.Add(time.Hour),
+				},
+			}
+
+			err = VerifySET(entry, verifiers)
+			assert.NoError(t, err)
 		})
 	}
 }
