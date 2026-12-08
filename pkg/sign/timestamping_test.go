@@ -17,12 +17,16 @@ package sign
 import (
 	"bytes"
 	"context"
+	"crypto"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"net/http"
 	"testing"
 
+	"github.com/digitorus/timestamp"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func getTSAResponse(req []byte) (*http.Response, error) {
@@ -96,6 +100,54 @@ func (e *errorFirstTSA) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	return getTSAResponse(reqBytes)
+}
+
+// capturingTSA records the parsed RFC 3161 request before answering it.
+type capturingTSA struct {
+	Request *timestamp.Request
+}
+
+func (c *capturingTSA) RoundTrip(req *http.Request) (*http.Response, error) {
+	reqBytes, err := io.ReadAll(req.Body)
+	if err != nil {
+		return nil, err
+	}
+	c.Request, err = timestamp.ParseRequest(reqBytes)
+	if err != nil {
+		return nil, err
+	}
+
+	return getTSAResponse(reqBytes)
+}
+
+func Test_GetTimestampRequest(t *testing.T) {
+	signature := []byte("somestuff")
+	expectedHash := sha256.Sum256(signature)
+
+	for _, tc := range []struct {
+		name                string
+		requestCertificates bool
+	}{
+		{name: "default omits certReq", requestCertificates: false},
+		{name: "RequestCertificates sets certReq", requestCertificates: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &capturingTSA{}
+			tsa := NewTimestampAuthority(&TimestampAuthorityOptions{
+				Transport:           client,
+				RequestCertificates: tc.requestCertificates,
+			})
+
+			resp, err := tsa.GetTimestamp(context.Background(), signature)
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			require.NotNil(t, client.Request)
+
+			assert.Equal(t, crypto.SHA256, client.Request.HashAlgorithm)
+			assert.Equal(t, expectedHash[:], client.Request.HashedMessage)
+			assert.Equal(t, tc.requestCertificates, client.Request.Certificates)
+		})
+	}
 }
 
 func Test_GetTimestamp(t *testing.T) {
