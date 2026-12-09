@@ -17,7 +17,6 @@ package main
 import (
 	"bytes"
 	"crypto"
-	"crypto/ecdsa"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
@@ -236,7 +235,7 @@ func (*nonExpiringVerifier) ValidAtTime(_ time.Time) bool {
 
 func trustedPublicKeyMaterial(pk crypto.PublicKey) *root.TrustedPublicKeyMaterial {
 	return root.NewTrustedPublicKeyMaterial(func(string) (root.TimeConstrainedVerifier, error) {
-		verifier, err := signature.LoadECDSAVerifier(pk.(*ecdsa.PublicKey), crypto.SHA256)
+		verifier, err := signature.LoadDefaultVerifier(pk)
 		if err != nil {
 			return nil, err
 		}
