@@ -16,7 +16,6 @@ package verify
 
 import (
 	"context"
-	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -105,7 +104,7 @@ func TestVerifyEnvelopeSignatureCount(t *testing.T) {
 						[]byte("test-payload"))
 					assert.NoError(t, err)
 				}
-				sigver, err := signature.LoadECDSAVerifier(pubk, crypto.SHA256)
+				sigver, err := signature.LoadDefaultVerifier(pubk)
 				assert.NoError(t, err)
 				err = verifyEnvelope(
 					sigver,

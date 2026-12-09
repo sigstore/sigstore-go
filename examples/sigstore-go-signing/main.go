@@ -15,7 +15,6 @@
 package main
 
 import (
-	"crypto"
 	"crypto/x509"
 	"encoding/pem"
 	"flag"
@@ -24,6 +23,7 @@ import (
 	"os"
 	"time"
 
+	protocommon "github.com/sigstore/protobuf-specs/gen/pb-go/common/v1"
 	"github.com/sigstore/sigstore-go/pkg/root"
 	"github.com/sigstore/sigstore-go/pkg/sign"
 	"github.com/sigstore/sigstore-go/pkg/tuf"
@@ -37,6 +37,7 @@ var idToken *string
 var intoto *bool
 var tsa *bool
 var rekor *bool
+var keyAlg *string
 var signingconfigPath string
 var trustedrootPath string
 
@@ -45,6 +46,7 @@ func init() {
 	intoto = flag.Bool("in-toto", false, "Content to sign is in-toto document")
 	tsa = flag.Bool("tsa", false, "Include signed timestamp from timestamp authority")
 	rekor = flag.Bool("rekor", false, "Including transparency log entry from Rekor")
+	keyAlg = flag.String("key-alg", "", "algorithm to use for signing key, like ecdsa-p384")
 
 	flag.StringVar(&signingconfigPath, "signing-config", "", "Path to signingconfig JSON file")
 	flag.StringVar(&signingconfigPath, "s", "", "Path to signingconfig JSON file")
@@ -83,7 +85,12 @@ func main() {
 		}
 	}
 
-	keypair, err := sign.NewEphemeralKeypair(nil)
+	keyOpts := &sign.EphemeralKeypairOptions{}
+	if *keyAlg == "ecdsa-p384" {
+		keyOpts.Algorithm = protocommon.PublicKeyDetails_PKIX_ECDSA_P384_SHA_384
+	}
+
+	keypair, err := sign.NewEphemeralKeypair(keyOpts)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -170,7 +177,7 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		verifier, err := signature.LoadVerifier(pubKey, crypto.SHA256)
+		verifier, err := signature.LoadDefaultVerifier(pubKey)
 		if err != nil {
 			log.Fatal(err)
 		}
