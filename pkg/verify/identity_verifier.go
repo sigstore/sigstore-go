@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"crypto/mldsa"
 	"crypto/sha256"
-	"crypto/x509"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -30,6 +29,7 @@ import (
 	"github.com/secure-systems-lab/go-securesystemslib/dsse"
 	"github.com/sigstore/sigstore-go/pkg/fulcio/certificate"
 	"github.com/sigstore/sigstore-go/pkg/root"
+	"github.com/sigstore/sigstore/pkg/cryptoutils"
 	"github.com/transparency-dev/formats/proof"
 )
 
@@ -127,9 +127,8 @@ func (v *IdentityVerifier) Verify(entity VerifiableEntity, pb PolicyBuilder) (*I
 	// Artifact double hash
 	msgHash := sha256.Sum256(artifactDigest)
 
-	var contextHashes []byte
-	var rootOfTrustHash [32]byte
-	var receiptDigest [32]byte
+	var leafPrefix []byte
+	var receiptDigest [sha256.Size]byte
 	var verifiedIdentity *CertificateIdentity
 
 	if len(artifactSig) > 0 {
@@ -139,8 +138,7 @@ func (v *IdentityVerifier) Verify(entity VerifiableEntity, pb PolicyBuilder) (*I
 
 		receiptDigest = sha256.Sum256(artifactSig)
 
-		var contextBytes []byte
-		contextBytes, contextHashes, err = computeContextClaimHashes(extraClaims)
+		contextBytes, contextHashes, err := computeContextClaimHashes(extraClaims)
 		if err != nil {
 			return nil, err
 		}
@@ -148,11 +146,7 @@ func (v *IdentityVerifier) Verify(entity VerifiableEntity, pb PolicyBuilder) (*I
 			return nil, errors.New("context in tlog extra data does not match policy context")
 		}
 
-		// c2sp.org/identity-transparency/v1 || 0x00 || SHA256(messageDigest) [|| contextHashes]
-		prehashedData := append([]byte("c2sp.org/identity-transparency/v1\x00"), msgHash[:]...)
-		prehashedData = append(prehashedData, contextHashes...)
-
-		rootOfTrustHash, err = verifyPublicKeySignature(v.trustedMaterial, artifactSig, prehashedData, allTimestamps)
+		leafPrefix, err = verifyPublicKeySignature(v.trustedMaterial, artifactSig, msgHash, contextHashes, allTimestamps)
 		if err != nil {
 			return nil, err
 		}
@@ -165,7 +159,7 @@ func (v *IdentityVerifier) Verify(entity VerifiableEntity, pb PolicyBuilder) (*I
 			return nil, errors.New("can't verify context: entity was not signed with a public key")
 		}
 
-		contextHashes = computeOIDCClaimHashes(extraClaims)
+		contextHashes := computeOIDCClaimHashes(extraClaims)
 
 		issuer, ok := extraClaims["issuer"]
 		if !ok || issuer == "" {
@@ -189,10 +183,13 @@ func (v *IdentityVerifier) Verify(entity VerifiableEntity, pb PolicyBuilder) (*I
 			}
 		}
 
-		rootOfTrustHash = sha256.Sum256([]byte(issuer))
+		leafOwnerHash := sha256.Sum256([]byte(issuer))
+		leafPrefix = computeIdentityLeafPrefix(identityReceiptTypeNull, leafOwnerHash, msgHash, contextHashes)
+		// NULL receipt (0x00): the receipt is the empty byte string "", so Hash(receipt) is SHA-256("").
+		receiptDigest = sha256.Sum256(nil)
 	}
 
-	if err := verifyIdentityInclusionProof(&tlogProof, parsedCheckpoint, rootOfTrustHash, msgHash, contextHashes, receiptDigest); err != nil {
+	if err := verifyIdentityInclusionProof(&tlogProof, parsedCheckpoint, leafPrefix, receiptDigest); err != nil {
 		return nil, err
 	}
 
@@ -316,9 +313,13 @@ func verifyDSSEEnvelopeStatement(envelope EnvelopeContent, policy *PolicyConfig)
 	return stmt, nil
 }
 
-// verifyPublicKeySignature verifies an artifact signature against the trusted public keys in
-// TrustedMaterial that are valid at all provided timestamps, returning the root-of-trust hash.
-func verifyPublicKeySignature(tm root.TrustedMaterial, artifactSig, prehashedData []byte, timestamps []time.Time) ([32]byte, error) {
+// verifyPublicKeySignature verifies an artifact signature against the trusted
+// ML-DSA-44 public keys in TrustedMaterial that are valid at all provided
+// timestamps, returning the signed identity leaf prefix for inclusion verification.
+func verifyPublicKeySignature(tm root.TrustedMaterial, artifactSig []byte, msgHash [sha256.Size]byte, contextHashes []byte, timestamps []time.Time) ([]byte, error) {
+	if len(artifactSig) != mldsa.MLDSA44().SignatureSize() {
+		return nil, fmt.Errorf("invalid ML-DSA-44 signature length: expected %d bytes, got %d", mldsa.MLDSA44().SignatureSize(), len(artifactSig))
+	}
 	for _, verifier := range tm.PublicKeyVerifiers() {
 		if verifier == nil {
 			continue
@@ -339,24 +340,26 @@ func verifyPublicKeySignature(tm root.TrustedMaterial, artifactSig, prehashedDat
 			continue
 		}
 		mldsaKey, ok := pubKey.(*mldsa.PublicKey)
-		if !ok || mldsaKey == nil || mldsaKey.Parameters() != mldsa.MLDSA44() {
+		if !ok {
+			continue
+		}
+		params, err := cryptoutils.ValidateMLDSAPublicKey(mldsaKey)
+		if err != nil || params != mldsa.MLDSA44() {
 			continue
 		}
 
-		pubKeyBytes, err := x509.MarshalPKIXPublicKey(pubKey)
-		if err != nil {
+		leafOwnerHash := sha256.Sum256(mldsaKey.Bytes())
+		leafPrefix := computeIdentityLeafPrefix(identityReceiptTypeMLDSA44, leafOwnerHash, msgHash, contextHashes)
+		payload := computeIdentitySignaturePayload(leafPrefix)
+
+		if err := verifier.VerifySignature(bytes.NewReader(artifactSig), bytes.NewReader(payload)); err != nil {
 			continue
 		}
 
-		if err := verifier.VerifySignature(bytes.NewReader(artifactSig), bytes.NewReader(prehashedData)); err != nil {
-			continue
-		}
-
-		rot := append([]byte("ML-DSA-44"), pubKeyBytes...)
-		return sha256.Sum256(rot), nil
+		return leafPrefix, nil
 	}
 
-	return [32]byte{}, errors.New("artifact signature verification failed: no matching trusted public key")
+	return nil, errors.New("artifact signature verification failed: no matching trusted public key")
 }
 
 // PKIVerifier verifies PKI-based signatures backed by a certificate authority and
@@ -454,7 +457,9 @@ func (v *KeyVerifier) Verify(_ VerifiableEntity, _ PolicyBuilder) (*IdentityVeri
 	// 1. Extracting the artifact/DSSE digest and optional in-toto statement via extractIdentityArtifactDigest.
 	// 2. When v.signedTimestampThreshold > 0, verifying RFC 3161 signed timestamps against
 	//    v.trustedMaterial.TimestampingAuthorities() via VerifySignedTimestampWithThreshold.
-	// 3. Verifying the artifact signature against v.trustedMaterial.PublicKeyVerifiers()
-	//    valid at the verified timestamps via verifyPublicKeySignature.
+	// 3. Verifying the artifact/DSSE signature directly against
+	//    v.trustedMaterial.PublicKeyVerifiers() valid at the verified timestamps
+	//    (do not reuse verifyPublicKeySignature, which builds the
+	//    c2sp.org/identity-transparency leaf prefix and domain-separated payload).
 	return nil, errNotImplemented
 }

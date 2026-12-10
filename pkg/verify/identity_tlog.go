@@ -33,6 +33,7 @@ import (
 	"github.com/sigstore/rekor-tiles/v2/pkg/note"
 	rekorVerify "github.com/sigstore/rekor-tiles/v2/pkg/verify"
 	"github.com/sigstore/sigstore-go/pkg/root"
+	"github.com/sigstore/sigstore/pkg/cryptoutils"
 	"github.com/sigstore/sigstore/pkg/signature"
 	formatsLog "github.com/transparency-dev/formats/log"
 	"github.com/transparency-dev/formats/proof"
@@ -41,9 +42,13 @@ import (
 )
 
 const (
-	contextClaimKey    = "context"
-	maxExtraDataClaims = 64
-	maxExtraDataBytes  = 64 * 1024
+	identityTransparencyDomainSeparator = "c2sp.org/identity-transparency"
+	identityLeafVersion                 = byte(0x01)
+	identityReceiptTypeNull             = byte(0x00)
+	identityReceiptTypeMLDSA44          = byte(0x02)
+	contextClaimKey                     = "context"
+	maxExtraDataClaims                  = 64
+	maxExtraDataBytes                   = 64 * 1024
 )
 
 // verifyIdentityCheckpoint verifies a transparency log checkpoint against the
@@ -131,7 +136,11 @@ func parseCheckpoint(chkpt []byte, origin string, verifier signature.Verifier) (
 		return nil, nil, err
 	}
 	mldsaKey, isMLDSA := pk.(*mldsa.PublicKey)
-	if !isMLDSA || mldsaKey == nil || mldsaKey.Parameters() != mldsa.MLDSA44() {
+	if !isMLDSA {
+		return nil, nil, errors.New("checkpoint public key must be an ML-DSA-44 key")
+	}
+	params, err := cryptoutils.ValidateMLDSAPublicKey(mldsaKey)
+	if err != nil || params != mldsa.MLDSA44() {
 		return nil, nil, errors.New("checkpoint public key must be an ML-DSA-44 key")
 	}
 
@@ -262,17 +271,39 @@ func computeOIDCClaimHashes(extraClaims map[string]string) []byte {
 	return contextHashes
 }
 
+// computeIdentityLeafPrefix builds the c2sp.org/identity-transparency v0x01 leaf
+// entry bytes preceding Hash(receipt):
+// 0x01 || ReceiptType || Hash(leaf owner) || Hash(message) || contextHashes.
+func computeIdentityLeafPrefix(receiptType byte, leafOwnerHash, msgHash [sha256.Size]byte, contextHashes []byte) []byte {
+	prefix := make([]byte, 0, 2+2*sha256.Size+len(contextHashes))
+	prefix = append(prefix, identityLeafVersion, receiptType)
+	prefix = append(prefix, leafOwnerHash[:]...)
+	prefix = append(prefix, msgHash[:]...)
+	prefix = append(prefix, contextHashes...)
+	return prefix
+}
+
+// computeIdentitySignaturePayload builds the signed message for signature-based
+// receipts per c2sp.org/identity-transparency:
+// "c2sp.org/identity-transparency" || 0x00 || leafPrefix.
+func computeIdentitySignaturePayload(leafPrefix []byte) []byte {
+	payload := make([]byte, 0, len(identityTransparencyDomainSeparator)+1+len(leafPrefix))
+	payload = append(payload, identityTransparencyDomainSeparator...)
+	payload = append(payload, 0x00)
+	payload = append(payload, leafPrefix...)
+	return payload
+}
+
 // verifyIdentityInclusionProof reconstructs the identity transparency leaf hash
-// and verifies the RFC 6962 Merkle inclusion proof against the checkpoint.
-func verifyIdentityInclusionProof(tlogProof *proof.TLogProof, cp *formatsLog.Checkpoint, rootOfTrustHash [32]byte, msgHash [32]byte, contextHashes []byte, receiptDigest [32]byte) error {
-	leafHash := []byte{0x01}
-	leafHash = append(leafHash, rootOfTrustHash[:]...)
-	leafHash = append(leafHash, msgHash[:]...)
-	leafHash = append(leafHash, contextHashes...)
-	leafHash = append(leafHash, receiptDigest[:]...)
+// from leafPrefix and receiptDigest and verifies the RFC 6962 Merkle inclusion
+// proof against the checkpoint.
+func verifyIdentityInclusionProof(tlogProof *proof.TLogProof, cp *formatsLog.Checkpoint, leafPrefix []byte, receiptDigest [sha256.Size]byte) error {
+	leaf := make([]byte, 0, len(leafPrefix)+sha256.Size)
+	leaf = append(leaf, leafPrefix...)
+	leaf = append(leaf, receiptDigest[:]...)
 
 	hasher := rfc6962.DefaultHasher
-	computedLeafHash := hasher.HashLeaf(leafHash)
+	computedLeafHash := hasher.HashLeaf(leaf)
 
 	proofHashes := make([][]byte, len(tlogProof.Hashes))
 	for i, h := range tlogProof.Hashes {

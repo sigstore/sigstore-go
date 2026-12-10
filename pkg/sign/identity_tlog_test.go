@@ -16,7 +16,10 @@ package sign
 
 import (
 	"context"
+	"crypto/mldsa"
 	"crypto/sha256"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -108,6 +111,42 @@ func TestIdentityRekorClient_Success(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, pbProof)
 	assert.Equal(t, tlogProofBytes, pbProof.Proof)
+
+	// Duplicate entry responses return HTTP 200 OK with a tlog-proof
+	var gotBody []byte
+	dupServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var readErr error
+		gotBody, readErr = io.ReadAll(r.Body)
+		assert.NoError(t, readErr)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(tlogProofBytes)
+	}))
+	defer dupServer.Close()
+
+	keypair, err := NewMLDSAKeypair()
+	require.NoError(t, err)
+	pkReq, err := (&PublicKeyCredential{Keypair: keypair}).ToIdentityRequestV001(context.Background(), digest[:])
+	require.NoError(t, err)
+
+	dupClient := NewIdentityRekorClient(dupServer.URL)
+	pbProof, err = dupClient.GetIdentityTransparencyLogEntry(context.Background(), pkReq)
+	require.NoError(t, err)
+	assert.Equal(t, tlogProofBytes, pbProof.Proof)
+
+	var wireReq struct {
+		Message   []byte `json:"message"`
+		PublicKey struct {
+			PublicKey []byte `json:"publicKey"`
+			Algorithm string `json:"algorithm"`
+			Signature []byte `json:"signature"`
+		} `json:"publicKey"`
+	}
+	require.NoError(t, json.Unmarshal(gotBody, &wireReq))
+	assert.Equal(t, pkReq.Message, wireReq.Message)
+	assert.Equal(t, "ML_DSA_44", wireReq.PublicKey.Algorithm)
+	assert.Equal(t, keypair.GetPublicKey().(*mldsa.PublicKey).Bytes(), wireReq.PublicKey.PublicKey)
+	assert.Len(t, wireReq.PublicKey.PublicKey, mldsa.MLDSA44().PublicKeySize())
+	assert.Equal(t, pkReq.GetPublicKey().Signature, wireReq.PublicKey.Signature)
 }
 
 func TestIdentityRekorClient_ErrorHandling(t *testing.T) {
