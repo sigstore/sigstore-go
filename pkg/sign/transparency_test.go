@@ -20,6 +20,7 @@ import (
 	"crypto/ecdsa"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"testing"
@@ -28,12 +29,17 @@ import (
 	"github.com/go-openapi/strfmt"
 	"github.com/secure-systems-lab/go-securesystemslib/dsse"
 	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
+	protocommon "github.com/sigstore/protobuf-specs/gen/pb-go/common/v1"
 	protorekor "github.com/sigstore/protobuf-specs/gen/pb-go/rekor/v1"
+	rekortilespb "github.com/sigstore/rekor-tiles/v2/pkg/generated/protobuf"
+	rekortileshashedrekord "github.com/sigstore/rekor-tiles/v2/pkg/types/hashedrekord"
 	"github.com/sigstore/rekor/pkg/generated/client/entries"
 	"github.com/sigstore/rekor/pkg/generated/models"
+	"github.com/sigstore/sigstore-go/pkg/root"
 	"github.com/sigstore/sigstore/pkg/signature"
 	sigdsse "github.com/sigstore/sigstore/pkg/signature/dsse"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 var envelopeBody []byte
@@ -110,9 +116,12 @@ func (m *mockRekor) GetLogEntryByUUIDContext(_ context.Context, _ *entries.GetLo
 	return nil, errors.New("not implemented")
 }
 
-type mockRekorV2 struct{}
+type mockRekorV2 struct {
+	lastEntry any
+}
 
-func (m *mockRekorV2) Add(_ context.Context, _ any) (*protorekor.TransparencyLogEntry, error) {
+func (m *mockRekorV2) Add(_ context.Context, entry any) (*protorekor.TransparencyLogEntry, error) {
+	m.lastEntry = entry
 	rootHash := []byte("deadbeef")
 	tle := &protorekor.TransparencyLogEntry{
 		LogIndex: 0,
@@ -181,6 +190,248 @@ func Test_GetTransparencyLogEntryRekorV2(t *testing.T) {
 	err = rekor.GetTransparencyLogEntry(ctx, []byte(pubkey), bundle)
 	assert.Nil(t, err)
 	assert.NotNil(t, bundle.VerificationMaterial.TlogEntries)
+}
+
+type mockCertificateChainProvider struct {
+	chain [][]byte
+}
+
+func (m *mockCertificateChainProvider) GetCertificateChain(_ context.Context, _ Keypair, _ *CertificateProviderOptions) ([][]byte, error) {
+	return m.chain, nil
+}
+
+func Test_GetTransparencyLogEntryRekorV2Verifier(t *testing.T) {
+	ctx := context.Background()
+
+	virtualSigstoreOnce.Do(setupVirtualSigstore)
+	require.NoError(t, virtualSigstoreErr)
+
+	leafCert, _, err := virtualSigstore.GenerateLeafCert("identity", "issuer")
+	require.NoError(t, err)
+	fulcioCA, ok := virtualSigstore.FulcioCertificateAuthorities()[0].(*root.FulcioCertificateAuthority)
+	require.True(t, ok)
+	require.NotEmpty(t, fulcioCA.Intermediates)
+	intermediateCert := fulcioCA.Intermediates[0]
+
+	leafCertPEM := pem.EncodeToMemory(&pem.Block{
+		Type:  "CERTIFICATE",
+		Bytes: leafCert.Raw,
+	})
+
+	keypair, err := NewEphemeralKeypair(nil)
+	require.NoError(t, err)
+	pubKeyPEMStr, err := keypair.GetPublicKeyPem()
+	require.NoError(t, err)
+	pubKeyPEM := []byte(pubKeyPEMStr)
+	pubKeyBlock, _ := pem.Decode(pubKeyPEM)
+	require.NotNil(t, pubKeyBlock)
+
+	makeBundle := func(t *testing.T, vm *protobundle.VerificationMaterial) *protobundle.Bundle {
+		t.Helper()
+		b := &protobundle.Bundle{MediaType: bundleV03MediaType}
+		content := &PlainData{Data: []byte("hello world")}
+		sig, digest, signErr := keypair.SignData(ctx, content.PreAuthEncoding())
+		require.NoError(t, signErr)
+		content.Bundle(b, sig, digest, keypair.GetHashAlgorithm())
+		b.VerificationMaterial = vm
+		return b
+	}
+
+	tests := []struct {
+		name              string
+		verifierPEM       []byte
+		vm                *protobundle.VerificationMaterial
+		expectCertDER     []byte
+		expectPubKeyDER   []byte
+		expectErrContains string
+	}{
+		{
+			name:        "certificate_chain",
+			verifierPEM: leafCertPEM,
+			vm: &protobundle.VerificationMaterial{
+				Content: &protobundle.VerificationMaterial_X509CertificateChain{
+					X509CertificateChain: &protocommon.X509CertificateChain{
+						Certificates: []*protocommon.X509Certificate{
+							{RawBytes: leafCert.Raw},
+						},
+					},
+				},
+			},
+			expectCertDER: leafCert.Raw,
+		},
+		{
+			name:        "certificate_chain_with_intermediate",
+			verifierPEM: leafCertPEM,
+			vm: &protobundle.VerificationMaterial{
+				Content: &protobundle.VerificationMaterial_X509CertificateChain{
+					X509CertificateChain: &protocommon.X509CertificateChain{
+						Certificates: []*protocommon.X509Certificate{
+							{RawBytes: leafCert.Raw},
+							{RawBytes: intermediateCert.Raw},
+						},
+					},
+				},
+			},
+			expectCertDER: leafCert.Raw,
+		},
+		{
+			name:        "certificate",
+			verifierPEM: leafCertPEM,
+			vm: &protobundle.VerificationMaterial{
+				Content: &protobundle.VerificationMaterial_Certificate{
+					Certificate: &protocommon.X509Certificate{
+						RawBytes: leafCert.Raw,
+					},
+				},
+			},
+			expectCertDER: leafCert.Raw,
+		},
+		{
+			name:        "public_key",
+			verifierPEM: pubKeyPEM,
+			vm: &protobundle.VerificationMaterial{
+				Content: &protobundle.VerificationMaterial_PublicKey{
+					PublicKey: &protocommon.PublicKeyIdentifier{
+						Hint: string(keypair.GetHint()),
+					},
+				},
+			},
+			expectPubKeyDER: pubKeyBlock.Bytes,
+		},
+		{
+			name:              "invalid_pem",
+			verifierPEM:       []byte("not a pem block"),
+			vm:                &protobundle.VerificationMaterial{},
+			expectErrContains: "failed to decode PEM block",
+		},
+		{
+			name: "unknown_pem_type",
+			verifierPEM: pem.EncodeToMemory(&pem.Block{
+				Type:  "PRIVATE KEY",
+				Bytes: []byte("dummy"),
+			}),
+			vm:                &protobundle.VerificationMaterial{},
+			expectErrContains: "unknown key type: PRIVATE KEY",
+		},
+		{
+			name: "malformed_certificate_der",
+			verifierPEM: pem.EncodeToMemory(&pem.Block{
+				Type:  "CERTIFICATE",
+				Bytes: []byte("not der"),
+			}),
+			vm:                &protobundle.VerificationMaterial{},
+			expectErrContains: "x509:",
+		},
+		{
+			name: "malformed_public_key_der",
+			verifierPEM: pem.EncodeToMemory(&pem.Block{
+				Type:  "PUBLIC KEY",
+				Bytes: []byte("not der"),
+			}),
+			vm:                &protobundle.VerificationMaterial{},
+			expectErrContains: "asn1:",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &mockRekorV2{}
+			rekor := NewRekor(&RekorOptions{ClientV2: client, Version: rekorV2})
+			b := makeBundle(t, tc.vm)
+
+			err := rekor.GetTransparencyLogEntry(ctx, tc.verifierPEM, b)
+			if tc.expectErrContains != "" {
+				require.ErrorContains(t, err, tc.expectErrContains)
+				assert.Nil(t, client.lastEntry)
+				return
+			}
+
+			require.NoError(t, err)
+			require.Len(t, b.GetVerificationMaterial().GetTlogEntries(), 1)
+			req, ok := client.lastEntry.(*rekortilespb.HashedRekordRequestV002)
+			require.True(t, ok, "expected *rekortilespb.HashedRekordRequestV002, got %T", client.lastEntry)
+
+			verifier := req.GetSignature().GetVerifier()
+			require.NotNil(t, verifier)
+			assert.Equal(t, protocommon.PublicKeyDetails_PKIX_ECDSA_P256_SHA_256, verifier.GetKeyDetails())
+
+			if tc.expectCertDER != nil {
+				require.NotNil(t, verifier.GetX509Certificate())
+				assert.Equal(t, tc.expectCertDER, verifier.GetX509Certificate().GetRawBytes())
+				assert.Nil(t, verifier.GetPublicKey())
+			}
+			if tc.expectPubKeyDER != nil {
+				require.NotNil(t, verifier.GetPublicKey())
+				assert.Equal(t, tc.expectPubKeyDER, verifier.GetPublicKey().GetRawBytes())
+				assert.Nil(t, verifier.GetX509Certificate())
+			}
+		})
+	}
+}
+
+func Test_BundleRekorV2WithCertificateChainProvider(t *testing.T) {
+	virtualSigstoreOnce.Do(setupVirtualSigstore)
+	require.NoError(t, virtualSigstoreErr)
+
+	leafCert, leafPrivKey, err := virtualSigstore.GenerateLeafCert("identity", "issuer")
+	require.NoError(t, err)
+	leafSigner, ok := leafPrivKey.(crypto.Signer)
+	require.True(t, ok)
+
+	algDetails, err := signature.GetAlgorithmDetails(protocommon.PublicKeyDetails_PKIX_ECDSA_P256_SHA_256)
+	require.NoError(t, err)
+	keypair := &EphemeralKeypair{
+		options:    &EphemeralKeypairOptions{Algorithm: protocommon.PublicKeyDetails_PKIX_ECDSA_P256_SHA_256},
+		privKey:    leafSigner,
+		algDetails: algDetails,
+	}
+	algRegistry, err := signature.NewAlgorithmRegistryConfig([]protocommon.PublicKeyDetails{
+		protocommon.PublicKeyDetails_PKIX_ECDSA_P256_SHA_256,
+	})
+	require.NoError(t, err)
+
+	fulcioCA, ok := virtualSigstore.FulcioCertificateAuthorities()[0].(*root.FulcioCertificateAuthority)
+	require.True(t, ok)
+	require.NotEmpty(t, fulcioCA.Intermediates)
+	intermediateCert := fulcioCA.Intermediates[0]
+
+	chainProvider := &mockCertificateChainProvider{
+		chain: [][]byte{leafCert.Raw, intermediateCert.Raw},
+	}
+
+	contents := []struct {
+		name    string
+		content Content
+	}{
+		{name: "plain_data", content: &PlainData{Data: []byte("hello world")}},
+		{name: "dsse_data", content: &DSSEData{Data: []byte("hello world"), PayloadType: "application/vnd.in-toto+json"}},
+	}
+
+	for _, tc := range contents {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &mockRekorV2{}
+			b, err := Bundle(tc.content, keypair, BundleOptions{
+				CertificateChainProvider: chainProvider,
+				TransparencyLogs:         []Transparency{NewRekor(&RekorOptions{ClientV2: client, Version: rekorV2})},
+			})
+			require.NoError(t, err)
+			require.Len(t, b.GetVerificationMaterial().GetX509CertificateChain().GetCertificates(), 2)
+			require.Len(t, b.GetVerificationMaterial().GetTlogEntries(), 1)
+
+			req, ok := client.lastEntry.(*rekortilespb.HashedRekordRequestV002)
+			require.True(t, ok, "expected *rekortilespb.HashedRekordRequestV002, got %T", client.lastEntry)
+
+			verifier := req.GetSignature().GetVerifier()
+			require.NotNil(t, verifier.GetX509Certificate())
+			assert.Equal(t, leafCert.Raw, verifier.GetX509Certificate().GetRawBytes())
+			assert.Equal(t, protocommon.PublicKeyDetails_PKIX_ECDSA_P256_SHA_256, verifier.GetKeyDetails())
+			assert.Nil(t, verifier.GetPublicKey())
+
+			entry, err := rekortileshashedrekord.ToLogEntry(req, algRegistry)
+			require.NoError(t, err)
+			require.NotNil(t, entry)
+		})
+	}
 }
 
 type mockRekorConflict struct {
