@@ -260,33 +260,34 @@ func protoHashAlgoToHash(alg protocommon.HashAlgorithm) (crypto.Hash, error) {
 }
 
 func signContent(ctx context.Context, content Content, keypair Keypair) (sig, digest, rawData []byte, err error) {
-	r, err := preAuthEncodingReader(content)
-	if err != nil {
-		return nil, nil, nil, err
+	if streamingContent, ok := content.(StreamingContent); ok {
+		r := streamingContent.PreAuthEncodingReader()
+
+		hashAlg := keypair.GetHashAlgorithm()
+		if digestKP, ok := keypair.(DigestKeypair); ok && hashAlg != protocommon.HashAlgorithm_HASH_ALGORITHM_UNSPECIFIED {
+			hf, err := protoHashAlgoToHash(hashAlg)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			hasher := hf.New()
+			if _, err := io.Copy(hasher, r); err != nil {
+				return nil, nil, nil, fmt.Errorf("hashing content: %w", err)
+			}
+			digest = hasher.Sum(nil)
+			sig, err = digestKP.SignDigest(ctx, digest)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			return sig, digest, nil, nil
+		}
+		rawData, err = io.ReadAll(r)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("reading content: %w", err)
+		}
+	} else {
+		rawData = content.PreAuthEncoding()
 	}
 
-	hashAlg := keypair.GetHashAlgorithm()
-	if digestKP, ok := keypair.(DigestKeypair); ok && hashAlg != protocommon.HashAlgorithm_HASH_ALGORITHM_UNSPECIFIED {
-		hf, err := protoHashAlgoToHash(hashAlg)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		hasher := hf.New()
-		if _, err := io.Copy(hasher, r); err != nil {
-			return nil, nil, nil, fmt.Errorf("hashing content: %w", err)
-		}
-		digest = hasher.Sum(nil)
-		sig, err = digestKP.SignDigest(ctx, digest)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		return sig, digest, nil, nil
-	}
-
-	rawData, err = io.ReadAll(r)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("reading content: %w", err)
-	}
 	sig, digest, err = keypair.SignData(ctx, rawData)
 	if err != nil {
 		return nil, nil, nil, err

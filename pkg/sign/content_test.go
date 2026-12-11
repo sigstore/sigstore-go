@@ -34,8 +34,7 @@ func Test_PlainData(t *testing.T) {
 	pae := pd.PreAuthEncoding()
 	assert.Equal(t, pae, data)
 
-	r, err := preAuthEncodingReader(&pd)
-	require.NoError(t, err)
+	r := pd.PreAuthEncodingReader()
 	got, err := io.ReadAll(r)
 	require.NoError(t, err)
 	assert.Equal(t, data, got)
@@ -49,8 +48,7 @@ func Test_PlainData(t *testing.T) {
 func Test_PlainData_DataReader(t *testing.T) {
 	t.Run("DataReader streams bytes and PreAuthEncoding panics", func(t *testing.T) {
 		pd := &PlainData{DataReader: bytes.NewReader(data)}
-		r, err := preAuthEncodingReader(pd)
-		require.NoError(t, err)
+		r := pd.PreAuthEncodingReader()
 		got, err := io.ReadAll(r)
 		require.NoError(t, err)
 		assert.Equal(t, data, got)
@@ -59,17 +57,10 @@ func Test_PlainData_DataReader(t *testing.T) {
 
 	t.Run("empty PlainData reads zero bytes", func(t *testing.T) {
 		pd := &PlainData{}
-		r, err := preAuthEncodingReader(pd)
-		require.NoError(t, err)
+		r := pd.PreAuthEncodingReader()
 		got, err := io.ReadAll(r)
 		require.NoError(t, err)
 		assert.Empty(t, got)
-	})
-
-	t.Run("both Data and DataReader returns error", func(t *testing.T) {
-		pd := &PlainData{Data: data, DataReader: bytes.NewReader(data)}
-		_, err := preAuthEncodingReader(pd)
-		require.Error(t, err)
 	})
 }
 

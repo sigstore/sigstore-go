@@ -60,15 +60,19 @@ func IdentityBundle(content Content, cred IdentityCredential, opts IdentityBundl
 		ctx = context.Background()
 	}
 
-	r, err := preAuthEncodingReader(content)
-	if err != nil {
-		return nil, err
+	var digest []byte
+	if streamingContent, ok := content.(StreamingContent); ok {
+		r := streamingContent.PreAuthEncodingReader()
+		hasher := sha256.New()
+		if _, err := io.Copy(hasher, r); err != nil {
+			return nil, fmt.Errorf("hashing content: %w", err)
+		}
+		digest = hasher.Sum(nil)
+	} else {
+		payload := content.PreAuthEncoding()
+		sum := sha256.Sum256(payload)
+		digest = sum[:]
 	}
-	hasher := sha256.New()
-	if _, err := io.Copy(hasher, r); err != nil {
-		return nil, fmt.Errorf("hashing content: %w", err)
-	}
-	digest := hasher.Sum(nil)
 
 	req, err := cred.ToIdentityRequestV001(ctx, digest)
 	if err != nil {
