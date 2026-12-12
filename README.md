@@ -40,7 +40,7 @@ Note that the CLI examples are to demonstrate how to use the library, and not in
 [Tested](https://github.com/sigstore/sigstore-go/blob/main/.github/workflows/build.yml) with:
 
 - Unix-compatible OS and Windows
-- [Go 1.23+](https://go.dev/doc/install)
+- [Go 1.27+](https://go.dev/doc/install)
 
 Note that we do not provide built versions of this library, but you can see what architectures your version of `go` supports with `go tool dist list`.
 
