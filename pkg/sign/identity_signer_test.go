@@ -233,7 +233,7 @@ func (m *verifiableMockTlog) GetIdentityTransparencyLogEntry(ctx context.Context
 			return nil, err
 		}
 		receiptType = identityReceiptTypeMLDSA44
-		leafOwnerHash = sha256.Sum256(pk.GetPublicKey())
+		leafOwnerHash = sha256.Sum256(append([]byte{receiptType}, pk.GetPublicKey()...))
 		receiptDigest = sha256.Sum256(pk.GetSignature())
 		if len(pk.GetContext()) > 0 {
 			extraData = []byte("context:" + hex.EncodeToString(pk.GetContext()))
@@ -243,7 +243,7 @@ func (m *verifiableMockTlog) GetIdentityTransparencyLogEntry(ctx context.Context
 			contextHashes = append(contextHashes, k2[:]...)
 			contextHashes = append(contextHashes, v2[:]...)
 		}
-		signedPayload := append([]byte(identityTransparencyDomainSeparator), 0x00, identityLeafVersion, receiptType)
+		signedPayload := append([]byte(identityTransparencyDomainSeparator), 0x00, identityLeafVersion)
 		signedPayload = append(signedPayload, leafOwnerHash[:]...)
 		signedPayload = append(signedPayload, msgHash[:]...)
 		signedPayload = append(signedPayload, contextHashes...)
@@ -254,7 +254,7 @@ func (m *verifiableMockTlog) GetIdentityTransparencyLogEntry(ctx context.Context
 		receiptType = 0x00
 		receiptDigest = sha256.Sum256(nil)
 		extraData = []byte("identity:foo@bar.com\nissuer:https://example.com")
-		leafOwnerHash = sha256.Sum256([]byte("https://example.com"))
+		leafOwnerHash = sha256.Sum256(append([]byte{receiptType}, []byte("https://example.com")...))
 		ik1 := sha256.Sum256([]byte("identity"))
 		ik2 := sha256.Sum256(ik1[:])
 		iv1 := sha256.Sum256([]byte("foo@bar.com"))
@@ -276,7 +276,7 @@ func (m *verifiableMockTlog) GetIdentityTransparencyLogEntry(ctx context.Context
 		}
 	}
 
-	leaf := []byte{identityLeafVersion, receiptType}
+	leaf := []byte{identityLeafVersion}
 	leaf = append(leaf, leafOwnerHash[:]...)
 	leaf = append(leaf, msgHash[:]...)
 	leaf = append(leaf, contextHashes...)

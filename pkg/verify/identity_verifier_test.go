@@ -168,8 +168,7 @@ func TestIdentityVerifier_Verify_Success_PublicKey(t *testing.T) {
 	msgHash := sha256.Sum256(artifactDigest[:])
 
 	rawPubKey := artifactPrivKey.PublicKey().Bytes()
-	leafOwnerHash := sha256.Sum256(rawPubKey)
-	leafPrefix := computeIdentityLeafPrefix(identityReceiptTypeMLDSA44, leafOwnerHash, msgHash, nil)
+	leafPrefix := computeIdentityLeafPrefix(identityReceiptTypeMLDSA44, rawPubKey, msgHash, nil)
 	payload := computeIdentitySignaturePayload(leafPrefix)
 	artifactSig, err := artifactPrivKey.Sign(rand.Reader, payload, nil)
 	require.NoError(t, err)
@@ -274,7 +273,7 @@ func TestIdentityVerifier_Verify_Success_PublicKey(t *testing.T) {
 	assert.ErrorContains(t, err, "invalid ML-DSA-44 signature length")
 
 	// Signature over wrong ReceiptType is rejected
-	wrongReceiptPrefix := computeIdentityLeafPrefix(0x01, leafOwnerHash, msgHash, nil)
+	wrongReceiptPrefix := computeIdentityLeafPrefix(0x01, rawPubKey, msgHash, nil)
 	wrongReceiptSig, err := artifactPrivKey.Sign(rand.Reader, computeIdentitySignaturePayload(wrongReceiptPrefix), nil)
 	require.NoError(t, err)
 	_, err = verifier.Verify(&mockVerifiableEntity{
@@ -284,8 +283,7 @@ func TestIdentityVerifier_Verify_Success_PublicKey(t *testing.T) {
 	assert.ErrorContains(t, err, "no matching trusted public key")
 
 	// Signature over wrong leaf owner is rejected
-	otherOwnerHash := sha256.Sum256(otherPrivKey.PublicKey().Bytes())
-	wrongOwnerPrefix := computeIdentityLeafPrefix(identityReceiptTypeMLDSA44, otherOwnerHash, msgHash, nil)
+	wrongOwnerPrefix := computeIdentityLeafPrefix(identityReceiptTypeMLDSA44, otherPrivKey.PublicKey().Bytes(), msgHash, nil)
 	wrongOwnerSig, err := artifactPrivKey.Sign(rand.Reader, computeIdentitySignaturePayload(wrongOwnerPrefix), nil)
 	require.NoError(t, err)
 	_, err = verifier.Verify(&mockVerifiableEntity{
@@ -319,7 +317,7 @@ func TestIdentityVerifier_Verify_Success_PublicKey(t *testing.T) {
 	_, ctxHashes, err := computeContextClaimHashes(extraClaims)
 	require.NoError(t, err)
 
-	ctxLeafPrefix := computeIdentityLeafPrefix(identityReceiptTypeMLDSA44, leafOwnerHash, msgHash, ctxHashes)
+	ctxLeafPrefix := computeIdentityLeafPrefix(identityReceiptTypeMLDSA44, rawPubKey, msgHash, ctxHashes)
 	ctxPayload := computeIdentitySignaturePayload(ctxLeafPrefix)
 	ctxSig, err := artifactPrivKey.Sign(rand.Reader, ctxPayload, nil)
 	require.NoError(t, err)
@@ -388,8 +386,8 @@ func TestIdentityVerifier_Verify_Success_OIDC(t *testing.T) {
 	require.NoError(t, err)
 	contextHashes := computeOIDCClaimHashes(extraClaims)
 
-	leafOwnerHash := sha256.Sum256([]byte("https://example.com"))
-	leafPrefix := computeIdentityLeafPrefix(identityReceiptTypeNull, leafOwnerHash, msgHash, contextHashes)
+	leafOwner := []byte("https://example.com")
+	leafPrefix := computeIdentityLeafPrefix(identityReceiptTypeNull, leafOwner, msgHash, contextHashes)
 	leaf := append(append([]byte(nil), leafPrefix...), receiptDigest[:]...)
 	computedLeafHash := rfc6962.DefaultHasher.HashLeaf(leaf)
 
@@ -509,8 +507,8 @@ func TestIdentityVerifier_Verify_Success_DSSE(t *testing.T) {
 	require.NoError(t, err)
 	contextHashes := computeOIDCClaimHashes(extraClaims)
 
-	leafOwnerHash := sha256.Sum256([]byte("https://example.com"))
-	leafPrefix := computeIdentityLeafPrefix(identityReceiptTypeNull, leafOwnerHash, msgHash, contextHashes)
+	leafOwner := []byte("https://example.com")
+	leafPrefix := computeIdentityLeafPrefix(identityReceiptTypeNull, leafOwner, msgHash, contextHashes)
 	leaf := append(append([]byte(nil), leafPrefix...), receiptDigest[:]...)
 	computedLeafHash := rfc6962.DefaultHasher.HashLeaf(leaf)
 

@@ -42,10 +42,10 @@ import (
 )
 
 const (
-	identityTransparencyDomainSeparator = "c2sp.org/identity-transparency"
+	identityTransparencyDomainSeparator = "c2sp.org/idleaf-tlog"
 	identityLeafVersion                 = byte(0x01)
 	identityReceiptTypeNull             = byte(0x00)
-	identityReceiptTypeMLDSA44          = byte(0x02)
+	identityReceiptTypeMLDSA44          = byte(0x06)
 	contextClaimKey                     = "context"
 	maxExtraDataClaims                  = 64
 	maxExtraDataBytes                   = 64 * 1024
@@ -271,12 +271,13 @@ func computeOIDCClaimHashes(extraClaims map[string]string) []byte {
 	return contextHashes
 }
 
-// computeIdentityLeafPrefix builds the c2sp.org/identity-transparency v0x01 leaf
+// computeIdentityLeafPrefix builds the c2sp.org/idleaf-tlog v0x01 leaf
 // entry bytes preceding Hash(receipt):
-// 0x01 || ReceiptType || Hash(leaf owner) || Hash(message) || contextHashes.
-func computeIdentityLeafPrefix(receiptType byte, leafOwnerHash, msgHash [sha256.Size]byte, contextHashes []byte) []byte {
-	prefix := make([]byte, 0, 2+2*sha256.Size+len(contextHashes))
-	prefix = append(prefix, identityLeafVersion, receiptType)
+// 0x01 || Hash(ReceiptType || leaf owner) || Hash(message) || contextHashes.
+func computeIdentityLeafPrefix(receiptType byte, leafOwner []byte, msgHash [sha256.Size]byte, contextHashes []byte) []byte {
+	leafOwnerHash := sha256.Sum256(append([]byte{receiptType}, leafOwner...))
+	prefix := make([]byte, 0, 1+2*sha256.Size+len(contextHashes))
+	prefix = append(prefix, identityLeafVersion)
 	prefix = append(prefix, leafOwnerHash[:]...)
 	prefix = append(prefix, msgHash[:]...)
 	prefix = append(prefix, contextHashes...)
@@ -284,8 +285,8 @@ func computeIdentityLeafPrefix(receiptType byte, leafOwnerHash, msgHash [sha256.
 }
 
 // computeIdentitySignaturePayload builds the signed message for signature-based
-// receipts per c2sp.org/identity-transparency:
-// "c2sp.org/identity-transparency" || 0x00 || leafPrefix.
+// receipts per c2sp.org/idleaf-tlog:
+// "c2sp.org/idleaf-tlog" || 0x00 || leafPrefix.
 func computeIdentitySignaturePayload(leafPrefix []byte) []byte {
 	payload := make([]byte, 0, len(identityTransparencyDomainSeparator)+1+len(leafPrefix))
 	payload = append(payload, identityTransparencyDomainSeparator...)

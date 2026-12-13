@@ -183,8 +183,7 @@ func (v *IdentityVerifier) Verify(entity VerifiableEntity, pb PolicyBuilder) (*I
 			}
 		}
 
-		leafOwnerHash := sha256.Sum256([]byte(issuer))
-		leafPrefix = computeIdentityLeafPrefix(identityReceiptTypeNull, leafOwnerHash, msgHash, contextHashes)
+		leafPrefix = computeIdentityLeafPrefix(identityReceiptTypeNull, []byte(issuer), msgHash, contextHashes)
 		// NULL receipt (0x00): the receipt is the empty byte string "", so Hash(receipt) is SHA-256("").
 		receiptDigest = sha256.Sum256(nil)
 	}
@@ -348,8 +347,7 @@ func verifyPublicKeySignature(tm root.TrustedMaterial, artifactSig []byte, msgHa
 			continue
 		}
 
-		leafOwnerHash := sha256.Sum256(mldsaKey.Bytes())
-		leafPrefix := computeIdentityLeafPrefix(identityReceiptTypeMLDSA44, leafOwnerHash, msgHash, contextHashes)
+		leafPrefix := computeIdentityLeafPrefix(identityReceiptTypeMLDSA44, mldsaKey.Bytes(), msgHash, contextHashes)
 		payload := computeIdentitySignaturePayload(leafPrefix)
 
 		if err := verifier.VerifySignature(bytes.NewReader(artifactSig), bytes.NewReader(payload)); err != nil {
@@ -460,6 +458,6 @@ func (v *KeyVerifier) Verify(_ VerifiableEntity, _ PolicyBuilder) (*IdentityVeri
 	// 3. Verifying the artifact/DSSE signature directly against
 	//    v.trustedMaterial.PublicKeyVerifiers() valid at the verified timestamps
 	//    (do not reuse verifyPublicKeySignature, which builds the
-	//    c2sp.org/identity-transparency leaf prefix and domain-separated payload).
+	//    c2sp.org/idleaf-tlog leaf prefix and domain-separated payload).
 	return nil, errNotImplemented
 }

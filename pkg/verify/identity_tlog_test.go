@@ -278,7 +278,7 @@ func TestParseCheckpoint_InvalidSignature(t *testing.T) {
 func TestVerifyIdentityCheckpoint_And_InclusionProof(t *testing.T) {
 	origin := "mock-origin"
 
-	leafOwnerHash := sha256.Sum256([]byte("https://example.com"))
+	leafOwner := []byte("https://example.com")
 	artifactDigest := sha256.Sum256([]byte("artifact"))
 	msgHash := sha256.Sum256(artifactDigest[:])
 	receiptDigest := sha256.Sum256(nil)
@@ -292,7 +292,7 @@ func TestVerifyIdentityCheckpoint_And_InclusionProof(t *testing.T) {
 	contextHashes := computeOIDCClaimHashes(extraClaims)
 	require.Len(t, contextHashes, 4*sha256.Size)
 
-	leafPrefix := computeIdentityLeafPrefix(identityReceiptTypeNull, leafOwnerHash, msgHash, contextHashes)
+	leafPrefix := computeIdentityLeafPrefix(identityReceiptTypeNull, leafOwner, msgHash, contextHashes)
 	leaf := append(append([]byte(nil), leafPrefix...), receiptDigest[:]...)
 	computedLeafHash := rfc6962.DefaultHasher.HashLeaf(leaf)
 
@@ -324,7 +324,7 @@ func TestVerifyIdentityCheckpoint_And_InclusionProof(t *testing.T) {
 
 		// Tampered message hash should fail inclusion proof
 		badMsgHash := sha256.Sum256([]byte("tampered"))
-		badLeafPrefix := computeIdentityLeafPrefix(identityReceiptTypeNull, leafOwnerHash, badMsgHash, contextHashes)
+		badLeafPrefix := computeIdentityLeafPrefix(identityReceiptTypeNull, leafOwner, badMsgHash, contextHashes)
 		err = verifyIdentityInclusionProof(tlogProof, cp, badLeafPrefix, receiptDigest)
 		assert.ErrorContains(t, err, "failed to verify inclusion proof")
 

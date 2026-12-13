@@ -112,25 +112,25 @@ func (c *PublicKeyCredential) ToIdentityRequestV001(ctx context.Context, message
 }
 
 const (
-	identityTransparencyDomainSeparator = "c2sp.org/identity-transparency"
+	identityTransparencyDomainSeparator = "c2sp.org/idleaf-tlog"
 	identityLeafVersion                 = byte(0x01)
-	identityReceiptTypeMLDSA44          = byte(0x02)
+	identityReceiptTypeMLDSA44          = byte(0x06)
 	contextClaimKey                     = "context"
 )
 
 // identitySigningPayload constructs:
-// "c2sp.org/identity-transparency" || 0x00 || 0x01 || ReceiptType ||
-// SHA256(rawPubKey) || SHA256(messageDigest) [|| SHA256(SHA256("context")) || SHA256(context)].
+// "c2sp.org/idleaf-tlog" || 0x00 || 0x01 || SHA256(ReceiptType || rawPubKey) ||
+// SHA256(messageDigest) [|| SHA256(SHA256("context")) || SHA256(context)].
 func identitySigningPayload(receiptType byte, rawPubKey, messageDigest, ctxDigest []byte) []byte {
-	leafOwnerHash := sha256.Sum256(rawPubKey)
+	leafOwnerHash := sha256.Sum256(append([]byte{receiptType}, rawPubKey...))
 	doubleHash := sha256.Sum256(messageDigest)
-	capacity := len(identityTransparencyDomainSeparator) + 1 + 2 + 2*sha256.Size
+	capacity := len(identityTransparencyDomainSeparator) + 1 + 1 + 2*sha256.Size
 	if len(ctxDigest) > 0 {
 		capacity += 2 * sha256.Size
 	}
 	payload := make([]byte, 0, capacity)
 	payload = append(payload, identityTransparencyDomainSeparator...)
-	payload = append(payload, 0x00, identityLeafVersion, receiptType)
+	payload = append(payload, 0x00, identityLeafVersion)
 	payload = append(payload, leafOwnerHash[:]...)
 	payload = append(payload, doubleHash[:]...)
 	if len(ctxDigest) > 0 {
