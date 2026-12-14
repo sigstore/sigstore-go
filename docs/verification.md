@@ -5,7 +5,7 @@ This document will walk through using `sigstore-go` to verify a Sigstore Bundle.
 ## Requirements
 
 - Unix-compatible OS
-- [Go 1.21](https://go.dev/doc/install)
+- [Go 1.27](https://go.dev/doc/install)
 
 ## Installation
 

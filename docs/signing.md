@@ -5,7 +5,7 @@ This document will walk you through using `sigstore-go` to generate a Sigstore b
 ## Requirements
 
 - Unix-compatible OS
-- [Go 1.21](https://go.dev/doc/install)
+- [Go 1.27](https://go.dev/doc/install)
 
 ## Installation
 
