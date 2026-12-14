@@ -135,16 +135,15 @@ func (c *Client) configPath() string {
 // As the tuf client updater does not support multiple refreshes during
 // its life-time, this will replace the TUF client updater with a new one.
 func (c *Client) Refresh() error {
-	var err error
-
-	c.up, err = updater.New(c.cfg)
+	up, err := updater.New(c.cfg)
 	if err != nil {
 		return fmt.Errorf("failed to create tuf updater: %w", err)
 	}
-	err = c.up.Refresh()
+	err = up.RefreshContext(c.opts.Context)
 	if err != nil {
 		return fmt.Errorf("tuf refresh failed: %w", err)
 	}
+	c.up = up
 	// If cache is disabled, we don't need to persist the last timestamp
 	if c.cfg.DisableLocalCache {
 		return nil
@@ -167,7 +166,7 @@ func (c *Client) GetTarget(target string) ([]byte, error) {
 	// Set filepath to the empty string. When we get targets,
 	// we rely in the target info struct instead.
 	const filePath = ""
-	ti, err := c.up.GetTargetInfo(target)
+	ti, err := c.up.GetTargetInfoContext(c.opts.Context, target)
 	if err != nil {
 		return nil, fmt.Errorf("getting info for target \"%s\": %w", target, err)
 	}
@@ -184,7 +183,7 @@ func (c *Client) GetTarget(target string) ([]byte, error) {
 	// Download of target is needed
 	// Ignore targetsBaseURL, set to empty string
 	const targetsBaseURL = ""
-	_, tb, err = c.up.DownloadTarget(ti, filePath, targetsBaseURL)
+	_, tb, err = c.up.DownloadTargetContext(c.opts.Context, ti, filePath, targetsBaseURL)
 	if err != nil {
 		return nil, fmt.Errorf("failed to download target file %s - %w", target, err)
 	}
