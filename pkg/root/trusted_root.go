@@ -530,12 +530,22 @@ func NewLiveTrustedRootFromTargetWithPeriod(opts *tuf.Options, target string, rf
 			case <-ticker.C:
 				client, err = tuf.New(opts)
 				if err != nil {
+					// A refresh cut short by the context ending is a
+					// shutdown, not a failure worth logging.
+					if isClosed(done) {
+						ticker.Stop()
+						return
+					}
 					log.Printf("error creating TUF client: %v", err)
 					continue
 				}
 
 				b, err := client.GetTarget(target)
 				if err != nil {
+					if isClosed(done) {
+						ticker.Stop()
+						return
+					}
 					log.Printf("error fetching trusted root: %v", err)
 					continue
 				}
@@ -553,6 +563,16 @@ func NewLiveTrustedRootFromTargetWithPeriod(opts *tuf.Options, target string, rf
 		}
 	}()
 	return ltr, nil
+}
+
+// isClosed reports whether done is closed. A nil channel is never closed.
+func isClosed(done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return true
+	default:
+		return false
+	}
 }
 
 func (l *LiveTrustedRoot) TimestampingAuthorities() []TimestampingAuthority {

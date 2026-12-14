@@ -329,3 +329,12 @@ func TestTrustedRootMLDSA(t *testing.T) {
 	_, err = NewTrustedRootFromJSON(jsonBytes)
 	assert.NoError(t, err)
 }
+
+func TestIsClosed(t *testing.T) {
+	assert.False(t, isClosed(nil), "a nil channel is never closed")
+
+	done := make(chan struct{})
+	assert.False(t, isClosed(done))
+	close(done)
+	assert.True(t, isClosed(done))
+}

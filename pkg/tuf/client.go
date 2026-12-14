@@ -15,6 +15,7 @@
 package tuf
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -96,7 +97,13 @@ func DefaultClient() (*Client, error) {
 // it may not even be possible.
 func (c *Client) loadMetadata() error {
 	// Load the metadata into memory and verify it
-	if err := c.up.Refresh(); err != nil {
+	ctx := c.requestContext()
+	if err := c.up.RefreshContext(ctx); err != nil {
+		// If the caller's context has ended, a full update would fail
+		// the same way; return the original error instead.
+		if ctx.Err() != nil {
+			return fmt.Errorf("tuf refresh failed: %w", err)
+		}
 		// this is most likely due to the lack of metadata files
 		// on disk. Perform a full update and return.
 		return c.Refresh()
@@ -122,6 +129,15 @@ func (c *Client) loadMetadata() error {
 	return c.Refresh()
 }
 
+// requestContext returns the context the client's TUF requests run under:
+// Options.Context when it is set, context.Background() otherwise.
+func (c *Client) requestContext() context.Context {
+	if c.opts.Context != nil {
+		return c.opts.Context
+	}
+	return context.Background()
+}
+
 func (c *Client) configPath() string {
 	var p = filepath.Join(
 		c.opts.CachePath,
@@ -134,17 +150,18 @@ func (c *Client) configPath() string {
 // Refresh forces a refresh of the underlying TUF client.
 // As the tuf client updater does not support multiple refreshes during
 // its life-time, this will replace the TUF client updater with a new one.
+// The new updater is only kept if its refresh succeeds: a failed or
+// cancelled refresh leaves the client with its previous, refreshed updater.
 func (c *Client) Refresh() error {
-	var err error
-
-	c.up, err = updater.New(c.cfg)
+	up, err := updater.New(c.cfg)
 	if err != nil {
 		return fmt.Errorf("failed to create tuf updater: %w", err)
 	}
-	err = c.up.Refresh()
+	err = up.RefreshContext(c.requestContext())
 	if err != nil {
 		return fmt.Errorf("tuf refresh failed: %w", err)
 	}
+	c.up = up
 	// If cache is disabled, we don't need to persist the last timestamp
 	if c.cfg.DisableLocalCache {
 		return nil
@@ -167,7 +184,7 @@ func (c *Client) GetTarget(target string) ([]byte, error) {
 	// Set filepath to the empty string. When we get targets,
 	// we rely in the target info struct instead.
 	const filePath = ""
-	ti, err := c.up.GetTargetInfo(target)
+	ti, err := c.up.GetTargetInfoContext(c.requestContext(), target)
 	if err != nil {
 		return nil, fmt.Errorf("getting info for target \"%s\": %w", target, err)
 	}
@@ -184,7 +201,7 @@ func (c *Client) GetTarget(target string) ([]byte, error) {
 	// Download of target is needed
 	// Ignore targetsBaseURL, set to empty string
 	const targetsBaseURL = ""
-	_, tb, err = c.up.DownloadTarget(ti, filePath, targetsBaseURL)
+	_, tb, err = c.up.DownloadTargetContext(c.requestContext(), ti, filePath, targetsBaseURL)
 	if err != nil {
 		return nil, fmt.Errorf("failed to download target file %s - %w", target, err)
 	}

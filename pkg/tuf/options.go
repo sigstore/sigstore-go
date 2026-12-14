@@ -71,11 +71,15 @@ type Options struct {
 	DisableConsistentSnapshot bool
 	// Fetcher is the metadata fetcher
 	Fetcher fetcher.Fetcher
-	// Context is the context for TUF background tasks
+	// Context, when set, is the context the client's TUF requests run
+	// under. Cancelling it stops the client from starting another download
+	// and, when the Fetcher implements go-tuf's fetcher.ContextFetcher (the
+	// default one does), aborts the download in flight and its retries. It
+	// also stops the background refresh of a LiveTrustedRoot.
 	Context context.Context
 }
 
-// WithContext sets the context for TUF background tasks
+// WithContext sets the context for TUF requests and background tasks
 func (o *Options) WithContext(ctx context.Context) *Options {
 	o.Context = ctx
 	return o
