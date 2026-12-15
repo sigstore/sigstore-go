@@ -21,6 +21,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
@@ -30,6 +33,8 @@ import (
 	_ "github.com/sigstore/rekor/pkg/types/hashedrekord"
 	"github.com/sigstore/sigstore-go/internal/limits"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 )
 
 func Test_getBundleVersion(t *testing.T) {
@@ -1382,4 +1387,77 @@ func TestVerificationContentIntermediatesParseError(t *testing.T) {
 	_, err = bundle.VerificationContent()
 	require.Error(t, err)
 	require.ErrorIs(t, err, ErrValidation)
+}
+
+const legacyCosignBundleJSON = `{"base64Signature":"MEUCIQ==","cert":"LS0tLS1CRUdJTg==",` +
+	`"rekorBundle":{"SignedEntryTimestamp":"MEUCIQ==","Payload":{"body":"e30=","integratedTime":1,"logIndex":1,"logID":"00"}}}`
+
+func TestUnmarshalJSONUnsupportedBundleFormat(t *testing.T) {
+	t.Parallel()
+	sigstoreBundle, err := os.ReadFile(filepath.Join("..", "testing", "data", "bundles", "othername.sigstore.json"))
+	require.NoError(t, err)
+	strayField := strings.Replace(string(sigstoreBundle), "{", `{"base64Signature":"MEUCIQ==",`, 1)
+
+	for _, tc := range []struct {
+		name        string
+		data        string
+		unsupported bool
+	}{
+		{name: "legacy cosign bundle", data: legacyCosignBundleJSON, unsupported: true},
+		{name: "legacy cosign bundle with only a signature", data: `{"base64Signature":"MEUCIQ=="}`, unsupported: true},
+		{name: "cosign v1.5 bundle with a TUF timestamp", data: `{"base64Signature":"MEUCIQ==","timestamp":{"signatures":[],"signed":{}}}`, unsupported: true},
+		{name: "unknown field", data: `{"foo":"bar"}`, unsupported: true},
+		{name: "empty media type and an unknown field", data: `{"mediaType":"","foo":"bar"}`, unsupported: true},
+		{name: "other media type and an unknown field", data: `{"mediaType":"application/vnd.oci.image.manifest.v1+json","foo":"bar"}`, unsupported: true},
+		{name: "null media type and an unknown field", data: `{"mediaType":null,"foo":"bar"}`, unsupported: true},
+		{name: "Sigstore bundle with an unknown field", data: strayField},
+		{name: "v2.0 bundle", data: `{"mediaType":"application/vnd.dev.sigstore.bundle.v2.0+json","verificationMaterial":{"transparencyLogProof":{"proof":"cHJvb2Y="}}}`},
+		{name: "future bundle version with a new field", data: `{"mediaType":"application/vnd.dev.sigstore.bundle.v0.4+json","newField":true}`},
+		{name: "media type repeated after an unknown field", data: `{"foo":"bar","mediaType":"","mediaType":""}`},
+		{name: "proto field name after an unknown field", data: `{"foo":"bar","media_type":"application/vnd.dev.sigstore.bundle.v0.3+json"}`},
+		{name: "media type given twice", data: `{"mediaType":"","media_type":"","foo":"bar"}`},
+		{name: "non-string media type", data: `{"mediaType":1,"foo":"bar"}`},
+		{name: "malformed known field", data: `{"verificationMaterial":"x","foo":"bar"}`},
+		{name: "trailing data", data: `{"foo":"bar"} {}`},
+		{name: "JSON array", data: `[]`},
+		{name: "JSON null", data: `null`},
+		{name: "empty input", data: ``},
+		{name: "not JSON", data: `not json`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			// The error protojson returns on its own.
+			parseErr := protojson.Unmarshal([]byte(tc.data), new(protobundle.Bundle))
+
+			var b Bundle
+			err := b.UnmarshalJSON([]byte(tc.data))
+			require.Error(t, err)
+			if !tc.unsupported {
+				require.Error(t, parseErr)
+				require.NotErrorIs(t, err, ErrValidation)
+				require.Equal(t, parseErr.Error(), err.Error())
+				return
+			}
+			require.Error(t, parseErr)
+			require.ErrorIs(t, err, ErrUnsupportedBundleFormat)
+			require.ErrorIs(t, err, proto.Error)
+			// protojson varies the spacing in its messages on purpose, so
+			// compare its message with itself rather than with a literal.
+			require.Equal(t, ErrUnsupportedBundleFormat.Error()+": "+parseErr.Error(), err.Error())
+		})
+	}
+
+	t.Run("Sigstore bundle loads", func(t *testing.T) {
+		t.Parallel()
+		var b Bundle
+		require.NoError(t, b.UnmarshalJSON(sigstoreBundle))
+	})
+
+	t.Run("LoadJSONFromPath", func(t *testing.T) {
+		t.Parallel()
+		path := filepath.Join(t.TempDir(), "legacy.bundle.json")
+		require.NoError(t, os.WriteFile(path, []byte(legacyCosignBundleJSON), 0o600))
+		_, err := LoadJSONFromPath(path)
+		require.ErrorIs(t, err, ErrUnsupportedBundleFormat)
+	})
 }
