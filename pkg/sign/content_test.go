@@ -34,7 +34,8 @@ func Test_PlainData(t *testing.T) {
 	pae := pd.PreAuthEncoding()
 	assert.Equal(t, pae, data)
 
-	r := pd.PreAuthEncodingReader()
+	r, err := pd.PreAuthEncodingReader()
+	require.NoError(t, err)
 	got, err := io.ReadAll(r)
 	require.NoError(t, err)
 	assert.Equal(t, data, got)
@@ -48,7 +49,8 @@ func Test_PlainData(t *testing.T) {
 func Test_PlainData_DataReader(t *testing.T) {
 	t.Run("DataReader streams bytes and PreAuthEncoding panics", func(t *testing.T) {
 		pd := &PlainData{DataReader: bytes.NewReader(data)}
-		r := pd.PreAuthEncodingReader()
+		r, err := pd.PreAuthEncodingReader()
+		require.NoError(t, err)
 		got, err := io.ReadAll(r)
 		require.NoError(t, err)
 		assert.Equal(t, data, got)
@@ -57,10 +59,17 @@ func Test_PlainData_DataReader(t *testing.T) {
 
 	t.Run("empty PlainData reads zero bytes", func(t *testing.T) {
 		pd := &PlainData{}
-		r := pd.PreAuthEncodingReader()
+		r, err := pd.PreAuthEncodingReader()
+		require.NoError(t, err)
 		got, err := io.ReadAll(r)
 		require.NoError(t, err)
 		assert.Empty(t, got)
+	})
+
+	t.Run("both Data and DataReader returns error", func(t *testing.T) {
+		pd := &PlainData{Data: data, DataReader: bytes.NewReader(data)}
+		_, err := pd.PreAuthEncodingReader()
+		require.Error(t, err)
 	})
 }
 
@@ -69,6 +78,12 @@ func Test_DSSEData(t *testing.T) {
 
 	pae := dsseData.PreAuthEncoding()
 	assert.True(t, strings.HasPrefix(string(pae), "DSSE"))
+
+	r, err := dsseData.PreAuthEncodingReader()
+	require.NoError(t, err)
+	got, err := io.ReadAll(r)
+	require.NoError(t, err)
+	assert.Equal(t, pae, got)
 
 	bundle := &protobundle.Bundle{}
 	dsseData.Bundle(bundle, data, data, protocommon.HashAlgorithm_SHA2_256)

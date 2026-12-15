@@ -260,4 +260,16 @@ func Test_Bundle_DataReader(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, b.GetMessageSignature())
 	})
+
+	t.Run("legacy content without StreamingContent", func(t *testing.T) {
+		kp, err := NewEphemeralKeypair(nil)
+		require.NoError(t, err)
+		content := struct{ Content }{&PlainData{Data: payload}}
+
+		b, err := Bundle(content, kp, BundleOptions{
+			TrustedRoot: trustedPublicKeyMaterial(kp.GetPublicKey()),
+		})
+		require.NoError(t, err)
+		require.NotNil(t, b.GetMessageSignature())
+	})
 }

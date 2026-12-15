@@ -16,6 +16,7 @@ package sign
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 
@@ -24,7 +25,6 @@ import (
 	protodsse "github.com/sigstore/protobuf-specs/gen/pb-go/dsse"
 )
 
-// TODO: Move PreAuthEncodingReader() into Content and remove StreamingContent in v2.0.
 type Content interface {
 	// Return the data to be signed
 	PreAuthEncoding() []byte
@@ -32,18 +32,25 @@ type Content interface {
 	Bundle(bundle *protobundle.Bundle, signature, digest []byte, hashAlgorithm protocommon.HashAlgorithm)
 }
 
-// StreamingContent is an optional extension to Content that allows streaming instead of buffering
+// TODO: Move PreAuthEncodingReader into Content and remove StreamingContent in v2.0.
+
+// StreamingContent is an optional extension to Content for streaming
+// pre-authentication encoding without buffering in memory.
 type StreamingContent interface {
-	// Return the data to be signed
-	PreAuthEncodingReader() io.Reader
-	// Add something that satisfies protobundle.isBundle_Content to bundle
-	Bundle(bundle *protobundle.Bundle, signature, digest []byte, hashAlgorithm protocommon.HashAlgorithm)
+	Content
+	// Return a reader for the data to be signed
+	PreAuthEncodingReader() (io.Reader, error)
 }
+
+var (
+	_ StreamingContent = (*PlainData)(nil)
+	_ StreamingContent = (*DSSEData)(nil)
+)
 
 type PlainData struct {
 	// Deprecated: Use DataReader instead.
 	Data []byte
-	// Streams the artifact bytes.
+	// Streams the artifact bytes. Cannot be set together with Data.
 	DataReader io.Reader
 }
 
@@ -54,11 +61,14 @@ func (pd *PlainData) PreAuthEncoding() []byte {
 	return pd.Data
 }
 
-func (pd *PlainData) PreAuthEncodingReader() io.Reader {
-	if pd.Data != nil || pd.DataReader == nil {
-		return bytes.NewReader(pd.Data)
+func (pd *PlainData) PreAuthEncodingReader() (io.Reader, error) {
+	if pd.Data != nil && pd.DataReader != nil {
+		return nil, errors.New("PlainData cannot specify both Data and DataReader")
 	}
-	return pd.DataReader
+	if pd.DataReader != nil {
+		return pd.DataReader, nil
+	}
+	return bytes.NewReader(pd.Data), nil
 }
 
 func (pd *PlainData) Bundle(bundle *protobundle.Bundle, signature, digest []byte, hashAlgorithm protocommon.HashAlgorithm) {
@@ -83,8 +93,8 @@ func (d *DSSEData) PreAuthEncoding() []byte {
 	return []byte(pae)
 }
 
-func (d *DSSEData) PreAuthEncodingReader() io.Reader {
-	return bytes.NewReader(d.PreAuthEncoding())
+func (d *DSSEData) PreAuthEncodingReader() (io.Reader, error) {
+	return bytes.NewReader(d.PreAuthEncoding()), nil
 }
 
 func (d *DSSEData) Bundle(bundle *protobundle.Bundle, signature, _ []byte, _ protocommon.HashAlgorithm) {

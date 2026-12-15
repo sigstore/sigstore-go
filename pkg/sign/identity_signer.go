@@ -15,6 +15,7 @@
 package sign
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -60,19 +61,21 @@ func IdentityBundle(content Content, cred IdentityCredential, opts IdentityBundl
 		ctx = context.Background()
 	}
 
-	var digest []byte
+	var r io.Reader
 	if streamingContent, ok := content.(StreamingContent); ok {
-		r := streamingContent.PreAuthEncodingReader()
-		hasher := sha256.New()
-		if _, err := io.Copy(hasher, r); err != nil {
-			return nil, fmt.Errorf("hashing content: %w", err)
+		var err error
+		r, err = streamingContent.PreAuthEncodingReader()
+		if err != nil {
+			return nil, err
 		}
-		digest = hasher.Sum(nil)
 	} else {
-		payload := content.PreAuthEncoding()
-		sum := sha256.Sum256(payload)
-		digest = sum[:]
+		r = bytes.NewReader(content.PreAuthEncoding())
 	}
+	hasher := sha256.New()
+	if _, err := io.Copy(hasher, r); err != nil {
+		return nil, fmt.Errorf("hashing content: %w", err)
+	}
+	digest := hasher.Sum(nil)
 
 	req, err := cred.ToIdentityRequestV001(ctx, digest)
 	if err != nil {
