@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 
 	bundleV2 "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v2"
 	verifyBundle "github.com/sigstore/sigstore-go/pkg/bundle"
@@ -60,10 +61,23 @@ func IdentityBundle(content Content, cred IdentityCredential, opts IdentityBundl
 		ctx = context.Background()
 	}
 
-	payload := content.PreAuthEncoding()
-	digest := sha256.Sum256(payload)
+	var r io.Reader
+	if streamingContent, ok := content.(StreamingContent); ok {
+		var err error
+		r, err = streamingContent.PreAuthEncodingReader()
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		r = bytes.NewReader(content.PreAuthEncoding())
+	}
+	hasher := sha256.New()
+	if _, err := io.Copy(hasher, r); err != nil {
+		return nil, fmt.Errorf("hashing content: %w", err)
+	}
+	digest := hasher.Sum(nil)
 
-	req, err := cred.ToIdentityRequestV001(ctx, digest[:])
+	req, err := cred.ToIdentityRequestV001(ctx, digest)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create identity request: %w", err)
 	}
@@ -109,7 +123,7 @@ func IdentityBundle(content Content, cred IdentityCredential, opts IdentityBundl
 		}
 		artifactOpts := verify.WithoutArtifactUnsafe()
 		if bundle.GetPayload() == nil {
-			artifactOpts = verify.WithArtifact(bytes.NewReader(payload))
+			artifactOpts = verify.WithArtifactDigest("sha256", digest)
 		}
 		var policyOpts []verify.PolicyOption
 		if pk := req.GetPublicKey(); pk != nil {

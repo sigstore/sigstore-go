@@ -65,11 +65,12 @@ func run() error {
 		return fmt.Errorf("missing FILE_TO_SIGN argument")
 	}
 
-	data, err := os.ReadFile(flag.Arg(0))
+	artifactFile, err := os.Open(flag.Arg(0))
 	if err != nil {
-		return fmt.Errorf("failed to read artifact: %w", err)
+		return fmt.Errorf("failed to open artifact: %w", err)
 	}
-	content := &sign.PlainData{Data: data}
+	defer artifactFile.Close()
+	content := &sign.PlainData{DataReader: artifactFile}
 
 	var pqcTUFClient *tuf.Client
 	if signingConfigPath == "" {

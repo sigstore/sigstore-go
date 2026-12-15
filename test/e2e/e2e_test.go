@@ -98,7 +98,7 @@ func TestSignVerify(t *testing.T) {
 		{
 			name: "hashedrekord_v001",
 			content: &sign.PlainData{
-				Data: artifactData,
+				DataReader: bytes.NewReader(artifactData),
 			},
 			digestAlg:          crypto.SHA256,
 			rekorVersion:       1,
@@ -117,7 +117,7 @@ func TestSignVerify(t *testing.T) {
 		{
 			name: "hashedrekor_v002",
 			content: &sign.PlainData{
-				Data: artifactData,
+				DataReader: bytes.NewReader(artifactData),
 			},
 			digestAlg:          crypto.SHA256,
 			rekorVersion:       2,
@@ -126,7 +126,7 @@ func TestSignVerify(t *testing.T) {
 		{
 			name: "hashedrekor_v002_key",
 			content: &sign.PlainData{
-				Data: artifactData,
+				DataReader: bytes.NewReader(artifactData),
 			},
 			digestAlg:          crypto.SHA256,
 			rekorVersion:       2,
@@ -136,7 +136,7 @@ func TestSignVerify(t *testing.T) {
 		{
 			name: "hashedrekor_v002_ecdsa_p384",
 			content: &sign.PlainData{
-				Data: artifactData,
+				DataReader: bytes.NewReader(artifactData),
 			},
 			digestAlg:          crypto.SHA384,
 			rekorVersion:       2,
@@ -146,7 +146,7 @@ func TestSignVerify(t *testing.T) {
 		{
 			name: "hashedrekor_v002_ed25519ph_key",
 			content: &sign.PlainData{
-				Data: artifactData,
+				DataReader: bytes.NewReader(artifactData),
 			},
 			digestAlg:          crypto.SHA512,
 			rekorVersion:       2,
@@ -385,11 +385,10 @@ func TestIdentitySignVerify(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	content := &sign.PlainData{
-		Data: randomData,
-	}
-
 	t.Run("identity_based_transparent_signing", func(t *testing.T) {
+		content := &sign.PlainData{
+			DataReader: bytes.NewReader(randomData),
+		}
 		cred := &sign.OIDCCredential{Token: token}
 
 		opts := sign.IdentityBundleOptions{
@@ -410,6 +409,9 @@ func TestIdentitySignVerify(t *testing.T) {
 	})
 
 	t.Run("key_based_transparent_signing", func(t *testing.T) {
+		content := &sign.PlainData{
+			DataReader: bytes.NewReader(randomData),
+		}
 		keypair, err := sign.NewMLDSAKeypair()
 		require.NoError(t, err)
 

@@ -549,7 +549,8 @@ func TestNoTimestamp(t *testing.T) {
 		keypair, err := sign.NewEphemeralKeypair(nil)
 		assert.NoError(t, err)
 
-		content := &sign.PlainData{Data: []byte("test content")}
+		artifact := []byte("test content")
+		content := &sign.PlainData{DataReader: bytes.NewReader(artifact)}
 		pBundle, err := sign.Bundle(content, keypair, sign.BundleOptions{})
 		assert.NoError(t, err)
 		entity, err := bundle.NewBundle(pBundle)
@@ -564,7 +565,7 @@ func TestNoTimestamp(t *testing.T) {
 		verifier, err := verify.NewVerifier(trustedRoot, verify.WithNoObserverTimestamps())
 		assert.NoError(t, err)
 
-		policy := verify.NewPolicy(verify.WithArtifact(bytes.NewReader(content.Data)), verify.WithKey())
+		policy := verify.NewPolicy(verify.WithArtifact(bytes.NewReader(artifact)), verify.WithKey())
 		_, err = verifier.Verify(entity, policy)
 		assert.NoError(t, err)
 	})
@@ -573,7 +574,8 @@ func TestNoTimestamp(t *testing.T) {
 		keypair, err := sign.NewEphemeralKeypair(nil)
 		assert.NoError(t, err)
 
-		content := &sign.PlainData{Data: []byte("test content")}
+		artifact := []byte("test content")
+		content := &sign.PlainData{DataReader: bytes.NewReader(artifact)}
 		pBundle, err := sign.Bundle(content, keypair, sign.BundleOptions{})
 		assert.NoError(t, err)
 		entity, err := bundle.NewBundle(pBundle)
@@ -589,7 +591,7 @@ func TestNoTimestamp(t *testing.T) {
 		verifier, err := verify.NewVerifier(trustedRoot, verify.WithNoObserverTimestamps())
 		assert.NoError(t, err)
 
-		policy := verify.NewPolicy(verify.WithArtifact(bytes.NewReader(content.Data)), verify.WithKey())
+		policy := verify.NewPolicy(verify.WithArtifact(bytes.NewReader(artifact)), verify.WithKey())
 		_, err = verifier.Verify(entity, policy)
 		assert.NoError(t, err)
 	})

@@ -210,20 +210,25 @@ func signBundle() (*protobundle.Bundle, error) {
 
 	signingOptions.TrustedRoot = getTrustedRoot(staging)
 
-	fileBytes, err := os.ReadFile(os.Args[len(os.Args)-1]) // #nosec G703 -- CLI argument
-	if err != nil {
-		return nil, err
-	}
-
+	artifactPath := os.Args[len(os.Args)-1]
 	var content sign.Content
 	if inToto {
+		fileBytes, err := os.ReadFile(artifactPath) // #nosec G703 -- CLI argument
+		if err != nil {
+			return nil, err
+		}
 		content = &sign.DSSEData{
 			Data:        fileBytes,
 			PayloadType: "application/vnd.in-toto+json",
 		}
 	} else {
+		artifactFile, err := os.Open(artifactPath) // #nosec G703 -- CLI argument
+		if err != nil {
+			return nil, err
+		}
+		defer artifactFile.Close()
 		content = &sign.PlainData{
-			Data: fileBytes,
+			DataReader: artifactFile,
 		}
 	}
 
