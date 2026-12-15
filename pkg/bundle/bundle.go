@@ -45,7 +45,7 @@ var ErrInvalidAttestation = fmt.Errorf("%w: invalid attestation", ErrValidation)
 var ErrMissingEnvelope = fmt.Errorf("%w: missing valid envelope", ErrInvalidAttestation)
 var ErrDecodingJSON = fmt.Errorf("%w: decoding json", ErrInvalidAttestation)
 var ErrDecodingB64 = fmt.Errorf("%w: decoding base64", ErrInvalidAttestation)
-var ErrLegacyCosignBundle = fmt.Errorf("%w: unsupported legacy cosign bundle format", ErrValidation)
+var ErrUnsupportedBundleFormat = fmt.Errorf("%w: unsupported bundle format", ErrValidation)
 
 const mediaTypeBase = "application/vnd.dev.sigstore.bundle"
 
@@ -246,8 +246,13 @@ func (b *Bundle) UnmarshalJSON(data []byte) error {
 	b.Bundle = new(protobundle.Bundle)
 	err := protojson.Unmarshal(data, b.Bundle)
 	if err != nil {
-		if isLegacyCosignBundle(data) {
-			return fmt.Errorf("%w: %w", ErrLegacyCosignBundle, err)
+		// if input has no bundle version, it is in an unsupported format
+		var pb protobundle.Bundle
+		opts := protojson.UnmarshalOptions{DiscardUnknown: true}
+		if opts.Unmarshal(data, &pb) == nil {
+			if _, versionErr := getBundleVersion(pb.GetMediaType()); versionErr != nil {
+				return fmt.Errorf("%w: %w", ErrUnsupportedBundleFormat, err)
+			}
 		}
 		return err
 	}
