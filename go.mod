@@ -11,8 +11,8 @@ require (
 	github.com/in-toto/in-toto-golang v0.11.0
 	github.com/secure-systems-lab/go-securesystemslib v0.11.1
 	github.com/sigstore/protobuf-specs v0.5.3-0.20261112181914-a84bc5ff572a
-	github.com/sigstore/rekor v1.6.5
-	github.com/sigstore/rekor-tiles/v2 v2.4.10
+	github.com/sigstore/rekor v1.6.6
+	github.com/sigstore/rekor-tiles/v2 v2.4.11
 	github.com/sigstore/sigstore v1.11.4
 	github.com/sigstore/timestamp-authority/v2 v2.2.2
 	github.com/stretchr/testify v1.12.1
