@@ -238,7 +238,10 @@ func LoadJSONFromPath(path string, opts ...Option) (*Bundle, error) {
 }
 
 func (b *Bundle) MarshalJSON() ([]byte, error) {
-	return protojson.Marshal(b.Bundle)
+	mo := protojson.MarshalOptions{
+		EmitDefaultValues: true,
+	}
+	return mo.Marshal(b.Bundle)
 }
 
 func (b *Bundle) UnmarshalJSON(data []byte) error {

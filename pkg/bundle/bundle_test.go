@@ -1106,6 +1106,30 @@ func Test_BundleValidation(t *testing.T) {
 	}
 }
 
+func TestMarshalJSONEmitsZeroLogIndex(t *testing.T) {
+	b := &Bundle{
+		Bundle: &protobundle.Bundle{
+			VerificationMaterial: &protobundle.VerificationMaterial{
+				TlogEntries: []*rekorv1.TransparencyLogEntry{{LogIndex: 0}},
+			},
+		},
+	}
+
+	data, err := b.MarshalJSON()
+	require.NoError(t, err)
+
+	var decoded struct {
+		VerificationMaterial struct {
+			TlogEntries []struct {
+				LogIndex json.RawMessage `json:"logIndex"`
+			} `json:"tlogEntries"`
+		} `json:"verificationMaterial"`
+	}
+	require.NoError(t, json.Unmarshal(data, &decoded))
+	require.Len(t, decoded.VerificationMaterial.TlogEntries, 1)
+	require.Equal(t, `"0"`, string(decoded.VerificationMaterial.TlogEntries[0].LogIndex))
+}
+
 func TestTlogEntriesCountCap(t *testing.T) {
 	overLimit := limits.MaxAllowedTlogEntries + 1
 	entries := make([]*rekorv1.TransparencyLogEntry, 0, overLimit)
