@@ -15,6 +15,7 @@
 package verify
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/ed25519"
@@ -22,7 +23,9 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
+	"math"
 	"testing"
 	"time"
 
@@ -34,6 +37,7 @@ import (
 	formatsLog "github.com/transparency-dev/formats/log"
 	"github.com/transparency-dev/formats/proof"
 	"github.com/transparency-dev/merkle/rfc6962"
+	"golang.org/x/crypto/cryptobyte"
 	sumdbNote "golang.org/x/mod/sumdb/note"
 )
 
@@ -66,6 +70,68 @@ func buildSignedCheckpoint(t *testing.T, privKey crypto.PrivateKey, origin strin
 
 	noteSigner, err := note.NewNoteSigner(context.Background(), origin, signer)
 	require.NoError(t, err)
+
+	signedNote, err := sumdbNote.Sign(&sumdbNote.Note{Text: string(cp.Marshal())}, noteSigner)
+	require.NoError(t, err)
+	return signedNote
+}
+
+type fixedTimestampNoteSigner struct {
+	name string
+	hash uint32
+	sign func([]byte) ([]byte, error)
+}
+
+func (s *fixedTimestampNoteSigner) Name() string                    { return s.name }
+func (s *fixedTimestampNoteSigner) KeyHash() uint32                 { return s.hash }
+func (s *fixedTimestampNoteSigner) Sign(msg []byte) ([]byte, error) { return s.sign(msg) }
+
+func buildSignedMLDSACheckpointWithTimestamp(t *testing.T, privKey *mldsa.PrivateKey, origin string, size uint64, hash []byte, timestamp uint64) []byte {
+	t.Helper()
+	cp := formatsLog.Checkpoint{
+		Origin: origin,
+		Size:   size,
+		Hash:   hash,
+	}
+
+	signer, err := signature.LoadDefaultSigner(privKey)
+	require.NoError(t, err)
+
+	keyID, _, err := note.KeyHash(origin, privKey.Public())
+	require.NoError(t, err)
+
+	noteSigner := &fixedTimestampNoteSigner{
+		name: origin,
+		hash: keyID,
+		sign: func(_ []byte) ([]byte, error) {
+			b := cryptobyte.NewBuilder(nil)
+			b.AddBytes([]byte("subtree/v1\n\x00"))
+			b.AddUint8LengthPrefixed(func(child *cryptobyte.Builder) {
+				child.AddBytes([]byte(origin))
+			})
+			b.AddUint64(timestamp)
+			b.AddUint8LengthPrefixed(func(child *cryptobyte.Builder) {
+				child.AddBytes([]byte(cp.Origin))
+			})
+			b.AddUint64(0)
+			b.AddUint64(cp.Size)
+			b.AddBytes(cp.Hash)
+			formattedMsg, err := b.Bytes()
+			if err != nil {
+				return nil, err
+			}
+
+			sig, err := signer.SignMessage(bytes.NewReader(formattedMsg))
+			if err != nil {
+				return nil, err
+			}
+
+			finalSig := make([]byte, 8, 8+len(sig))
+			binary.BigEndian.PutUint64(finalSig, timestamp)
+			finalSig = append(finalSig, sig...)
+			return finalSig, nil
+		},
+	}
 
 	signedNote, err := sumdbNote.Sign(&sumdbNote.Note{Text: string(cp.Marshal())}, noteSigner)
 	require.NoError(t, err)
@@ -228,6 +294,166 @@ func TestParseCheckpoint_MLDSA(t *testing.T) {
 	assert.Equal(t, origin, parsedCp.Origin)
 	require.Len(t, timestamps, 1)
 	assert.False(t, timestamps[0].IsZero())
+}
+
+func TestParseCheckpoint_MLDSA_ZeroTimestamp(t *testing.T) {
+	privKey, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	require.NoError(t, err)
+
+	verifier, err := signature.LoadVerifier(privKey.Public(), 0)
+	require.NoError(t, err)
+	origin := "mock-origin"
+	rootHash := sha256.Sum256([]byte("mock-hash"))
+
+	// Sanity check: the fixed-timestamp helper produces a valid checkpoint for a non-zero timestamp.
+	const validUnix = 1700000000
+	validCpBytes := buildSignedMLDSACheckpointWithTimestamp(t, privKey, origin, 10, rootHash[:], validUnix)
+	parsedCp, timestamps, err := parseCheckpoint(validCpBytes, origin, verifier)
+	require.NoError(t, err)
+	require.NotNil(t, parsedCp)
+	require.Equal(t, []time.Time{time.Unix(validUnix, 0)}, timestamps)
+
+	// Per c2sp.org/tlog-cosignature@v1.1.0#ml-dsa-44, timestamp == 0 means
+	// "no timestamp assertion" and must not be accepted as 1970-01-01T00:00:00Z.
+	zeroCpBytes := buildSignedMLDSACheckpointWithTimestamp(t, privKey, origin, 10, rootHash[:], 0)
+	_, _, err = parseCheckpoint(zeroCpBytes, origin, verifier)
+	require.ErrorContains(t, err, "no verified timestamps found in ML-DSA checkpoint")
+
+	// verifyIdentityCheckpoint must also reject a timestamp == 0 checkpoint
+	// even when the trusted log has no ValidityPeriodStart configured.
+	tm := &mockTlogTrustedMaterial{
+		rekorLog: &root.TransparencyLog{
+			BaseURL:   "https://" + origin,
+			PublicKey: privKey.Public(),
+		},
+	}
+	_, _, err = verifyIdentityCheckpoint(&proof.TLogProof{Checkpoint: zeroCpBytes}, tm)
+	require.ErrorContains(t, err, "no verified timestamps found in ML-DSA checkpoint")
+
+	// Overflowing timestamps (> math.MaxInt64 and values that wrap time.Unix) must be rejected.
+	overflowCpBytes := buildSignedMLDSACheckpointWithTimestamp(t, privKey, origin, 10, rootHash[:], uint64(math.MaxInt64)+1)
+	_, _, err = parseCheckpoint(overflowCpBytes, origin, verifier)
+	require.ErrorContains(t, err, "checkpoint timestamp overflows int64")
+
+	wrapCpBytes := buildSignedMLDSACheckpointWithTimestamp(t, privKey, origin, 10, rootHash[:], math.MaxInt64)
+	_, _, err = parseCheckpoint(wrapCpBytes, origin, verifier)
+	require.ErrorContains(t, err, "checkpoint timestamp overflows time.Time")
+}
+
+func makeNoteSigWithTimestamp(timestamp uint64) sumdbNote.Signature {
+	raw := make([]byte, 4+8+mldsa.MLDSA44().SignatureSize())
+	binary.BigEndian.PutUint64(raw[4:12], timestamp)
+	return sumdbNote.Signature{
+		Name:   "mock-origin",
+		Base64: base64.StdEncoding.EncodeToString(raw),
+	}
+}
+
+func TestExtractCheckpointTimestamps(t *testing.T) {
+	const (
+		ts1 = 1700000000
+		ts2 = 1700000060
+		// Seconds between year 1 and Unix epoch (Go time.unixToInternal).
+		unixToInternal = 62135596800
+		maxValidUnix   = math.MaxInt64 - unixToInternal
+	)
+
+	tests := []struct {
+		name    string
+		sigs    []sumdbNote.Signature
+		want    []time.Time
+		wantErr string
+	}{
+		{
+			name:    "empty signatures",
+			sigs:    nil,
+			wantErr: "no verified timestamps found in ML-DSA checkpoint",
+		},
+		{
+			name:    "single zero timestamp skipped leaving none",
+			sigs:    []sumdbNote.Signature{makeNoteSigWithTimestamp(0)},
+			wantErr: "no verified timestamps found in ML-DSA checkpoint",
+		},
+		{
+			name: "multiple zero timestamps skipped leaving none",
+			sigs: []sumdbNote.Signature{
+				makeNoteSigWithTimestamp(0),
+				makeNoteSigWithTimestamp(0),
+			},
+			wantErr: "no verified timestamps found in ML-DSA checkpoint",
+		},
+		{
+			name: "zero timestamp skipped when another signature has non-zero timestamp",
+			sigs: []sumdbNote.Signature{
+				makeNoteSigWithTimestamp(0),
+				makeNoteSigWithTimestamp(ts1),
+			},
+			want: []time.Time{time.Unix(ts1, 0)},
+		},
+		{
+			name: "zero timestamp skipped among multiple non-zero timestamps",
+			sigs: []sumdbNote.Signature{
+				makeNoteSigWithTimestamp(ts1),
+				makeNoteSigWithTimestamp(0),
+				makeNoteSigWithTimestamp(ts2),
+			},
+			want: []time.Time{time.Unix(ts1, 0), time.Unix(ts2, 0)},
+		},
+		{
+			name: "max non-wrapping time.Unix timestamp accepted",
+			sigs: []sumdbNote.Signature{makeNoteSigWithTimestamp(maxValidUnix)},
+			want: []time.Time{time.Unix(maxValidUnix, 0)},
+		},
+		{
+			name:    "first time.Unix wraparound timestamp rejected",
+			sigs:    []sumdbNote.Signature{makeNoteSigWithTimestamp(maxValidUnix + 1)},
+			wantErr: "checkpoint timestamp overflows time.Time",
+		},
+		{
+			name:    "MaxInt64 time.Unix wraparound timestamp rejected",
+			sigs:    []sumdbNote.Signature{makeNoteSigWithTimestamp(math.MaxInt64)},
+			wantErr: "checkpoint timestamp overflows time.Time",
+		},
+		{
+			name:    "int64 overflowing timestamp rejected",
+			sigs:    []sumdbNote.Signature{makeNoteSigWithTimestamp(uint64(math.MaxInt64) + 1)},
+			wantErr: "checkpoint timestamp overflows int64",
+		},
+		{
+			name: "signature too short rejected",
+			sigs: []sumdbNote.Signature{
+				{Name: "mock-origin", Base64: base64.StdEncoding.EncodeToString(make([]byte, 11))},
+			},
+			wantErr: "unexpected ML-DSA-44 checkpoint signature length",
+		},
+		{
+			name: "non-ML-DSA-44 length signature rejected (68-byte Ed25519)",
+			sigs: []sumdbNote.Signature{
+				{Name: "mock-origin", Base64: base64.StdEncoding.EncodeToString(make([]byte, 68))},
+			},
+			wantErr: "unexpected ML-DSA-44 checkpoint signature length",
+		},
+		{
+			name: "invalid base64 rejected",
+			sigs: []sumdbNote.Signature{
+				{Name: "mock-origin", Base64: "!!!not-base64!!!"},
+			},
+			wantErr: "decoding checkpoint signature",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := extractCheckpointTimestamps(tc.sigs)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				assert.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
 }
 
 func TestParseCheckpoint_Ed25519_Rejected(t *testing.T) {

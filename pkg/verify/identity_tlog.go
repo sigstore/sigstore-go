@@ -39,6 +39,7 @@ import (
 	"github.com/transparency-dev/formats/proof"
 	merkleproof "github.com/transparency-dev/merkle/proof"
 	"github.com/transparency-dev/merkle/rfc6962"
+	sumdbNote "golang.org/x/mod/sumdb/note"
 )
 
 const (
@@ -155,28 +156,48 @@ func parseCheckpoint(chkpt []byte, origin string, verifier signature.Verifier) (
 		return nil, nil, err
 	}
 
-	// ML-DSA checkpoints use the cosignature/v1 (subtree/v1) note format that
-	// embeds an 8-byte Unix timestamp immediately after the 4-byte key hash.
-	var verifiedTimestamps []time.Time
-	for _, sig := range parsedNote.Sigs {
-		sigBytes, err := base64.StdEncoding.DecodeString(sig.Base64)
-		if err != nil {
-			return nil, nil, fmt.Errorf("decoding checkpoint signature: %w", err)
-		}
-		if len(sigBytes) < 12 {
-			return nil, nil, errors.New("checkpoint signature too short to contain timestamp")
-		}
-		t := binary.BigEndian.Uint64(sigBytes[4:12])
-		if t > math.MaxInt64 {
-			return nil, nil, errors.New("checkpoint timestamp overflows int64")
-		}
-		verifiedTimestamps = append(verifiedTimestamps, time.Unix(int64(t), 0))
-	}
-	if len(verifiedTimestamps) == 0 {
-		return nil, nil, errors.New("no verified timestamps found in ML-DSA checkpoint")
+	verifiedTimestamps, err := extractCheckpointTimestamps(parsedNote.Sigs)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	return cp, verifiedTimestamps, nil
+}
+
+// extractCheckpointTimestamps parses embedded Unix timestamps from verified
+// ML-DSA cosignature/v1 (subtree/v1) note signatures, where the 8-byte
+// big-endian timestamp immediately follows the 4-byte key hash.
+// Per c2sp.org/tlog-cosignature@v1.1.0#ml-dsa-44, a zero timestamp means
+// "no timestamp assertion" and is skipped rather than treated as 1970-01-01.
+func extractCheckpointTimestamps(sigs []sumdbNote.Signature) ([]time.Time, error) {
+	expectedSigLen := 4 + 8 + mldsa.MLDSA44().SignatureSize()
+	var verifiedTimestamps []time.Time
+	for _, sig := range sigs {
+		sigBytes, err := base64.StdEncoding.DecodeString(sig.Base64)
+		if err != nil {
+			return nil, fmt.Errorf("decoding checkpoint signature: %w", err)
+		}
+		if len(sigBytes) != expectedSigLen {
+			return nil, fmt.Errorf("unexpected ML-DSA-44 checkpoint signature length: got %d, want %d", len(sigBytes), expectedSigLen)
+		}
+		t := binary.BigEndian.Uint64(sigBytes[4:12])
+		if t == 0 {
+			continue
+		}
+		if t > math.MaxInt64 {
+			return nil, errors.New("checkpoint timestamp overflows int64")
+		}
+		ts := time.Unix(int64(t), 0)
+		if ts.Before(time.Unix(0, 0)) {
+			return nil, errors.New("checkpoint timestamp overflows time.Time")
+		}
+		verifiedTimestamps = append(verifiedTimestamps, ts)
+	}
+	if len(verifiedTimestamps) == 0 {
+		return nil, errors.New("no verified timestamps found in ML-DSA checkpoint")
+	}
+
+	return verifiedTimestamps, nil
 }
 
 // parseExtraData parses newline-separated key:value claims from the tlog proof's extra data.
