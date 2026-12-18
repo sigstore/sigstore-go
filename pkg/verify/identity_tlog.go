@@ -167,6 +167,10 @@ func parseCheckpoint(chkpt []byte, origin string, verifier signature.Verifier) (
 			return nil, nil, errors.New("checkpoint signature too short to contain timestamp")
 		}
 		t := binary.BigEndian.Uint64(sigBytes[4:12])
+		// 0 timestamp means no timestamp assertion
+		if t == 0 {
+			continue
+		}
 		if t > math.MaxInt64 {
 			return nil, nil, errors.New("checkpoint timestamp overflows int64")
 		}
