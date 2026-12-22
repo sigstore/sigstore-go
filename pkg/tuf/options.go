@@ -143,6 +143,7 @@ func DefaultOptions() *Options {
 	opts.CachePath = filepath.Join(home, ".sigstore", "root")
 	opts.RepositoryBaseURL = DefaultMirror
 	opts.Fetcher = newDefaultFetcher()
+	opts.Context = context.Background()
 
 	return &opts
 }
