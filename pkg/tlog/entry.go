@@ -96,6 +96,9 @@ func NewEntry(body []byte, integratedTime int64, logIndex int64, logID []byte, s
 	}
 
 	if inclusionProof != nil {
+		if inclusionProof.RootHash == nil || inclusionProof.TreeSize == nil || inclusionProof.Checkpoint == nil {
+			return nil, fmt.Errorf("%w: inclusion proof is missing required fields", ErrNilValue)
+		}
 		hashes := make([][]byte, len(inclusionProof.Hashes))
 		for i, s := range inclusionProof.Hashes {
 			hashes[i], err = hex.DecodeString(s)
@@ -122,6 +125,9 @@ func NewEntry(body []byte, integratedTime int64, logIndex int64, logID []byte, s
 }
 
 func NewTlogEntry(tle *v1.TransparencyLogEntry) (*Entry, error) {
+	if tle == nil {
+		return nil, fmt.Errorf("%w: transparency log entry is nil", ErrNilValue)
+	}
 	var rekorV2Entry *rekortilespb.Entry
 	var rekorV1Entry types.EntryImpl
 	var err error
