@@ -15,6 +15,7 @@
 package verify
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/ed25519"
@@ -22,6 +23,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"testing"
 	"time"
@@ -34,6 +36,7 @@ import (
 	formatsLog "github.com/transparency-dev/formats/log"
 	"github.com/transparency-dev/formats/proof"
 	"github.com/transparency-dev/merkle/rfc6962"
+	"golang.org/x/crypto/cryptobyte"
 	sumdbNote "golang.org/x/mod/sumdb/note"
 )
 
@@ -55,21 +58,92 @@ func (m *mockTlogTrustedMaterial) RekorLogs() map[string]*root.TransparencyLog {
 
 func buildSignedCheckpoint(t *testing.T, privKey crypto.PrivateKey, origin string, size uint64, hash []byte) []byte {
 	t.Helper()
-	cp := formatsLog.Checkpoint{
-		Origin: origin,
-		Size:   size,
-		Hash:   hash,
-	}
-
 	signer, err := signature.LoadDefaultSigner(privKey)
 	require.NoError(t, err)
 
 	noteSigner, err := note.NewNoteSigner(context.Background(), origin, signer)
 	require.NoError(t, err)
 
-	signedNote, err := sumdbNote.Sign(&sumdbNote.Note{Text: string(cp.Marshal())}, noteSigner)
+	return buildSignedCheckpointWithSigner(t, noteSigner, origin, size, hash)
+}
+
+func buildSignedCheckpointWithSigner(t *testing.T, signer sumdbNote.Signer, origin string, size uint64, hash []byte) []byte {
+	t.Helper()
+	cp := formatsLog.Checkpoint{
+		Origin: origin,
+		Size:   size,
+		Hash:   hash,
+	}
+
+	signedNote, err := sumdbNote.Sign(&sumdbNote.Note{Text: string(cp.Marshal())}, signer)
 	require.NoError(t, err)
 	return signedNote
+}
+
+type timestampedCheckpointSigner struct {
+	name      string
+	keyHash   uint32
+	timestamp uint64
+	signer    signature.Signer
+}
+
+func (s timestampedCheckpointSigner) Name() string {
+	return s.name
+}
+
+func (s timestampedCheckpointSigner) KeyHash() uint32 {
+	return s.keyHash
+}
+
+func (s timestampedCheckpointSigner) Sign(msg []byte) ([]byte, error) {
+	var cp formatsLog.Checkpoint
+	_, err := cp.Unmarshal(msg)
+	if err != nil {
+		return nil, err
+	}
+
+	b := cryptobyte.NewBuilder(nil)
+	b.AddBytes([]byte("subtree/v1\n\x00"))
+	b.AddUint8LengthPrefixed(func(child *cryptobyte.Builder) {
+		child.AddBytes([]byte(s.name)) // 1 byte length-prefixed origin
+	})
+	b.AddUint64(s.timestamp) // timestamp
+	b.AddUint8LengthPrefixed(func(child *cryptobyte.Builder) {
+		child.AddBytes([]byte(cp.Origin)) // 1 byte length-prefixed log origin
+	})
+	b.AddUint64(0)       // start, always zero for a checkpoint
+	b.AddUint64(cp.Size) // end, always size of a log for a checkpoint
+	b.AddBytes(cp.Hash)  // current root hash
+
+	msgToSign, err := b.Bytes()
+	if err != nil {
+		return nil, err
+	}
+	sig, err := s.signer.SignMessage(bytes.NewReader(msgToSign))
+	if err != nil {
+		return nil, err
+	}
+	var encodedUint64 [8]byte
+	binary.BigEndian.PutUint64(encodedUint64[:], s.timestamp)
+	return append(encodedUint64[:], sig...), nil
+}
+
+func buildSignedCheckpointWithTimestamp(t *testing.T, privKey crypto.PrivateKey, origin string, size uint64, hash []byte, timestamp uint64) []byte {
+	t.Helper()
+	signer, err := signature.LoadDefaultSigner(privKey)
+	require.NoError(t, err)
+	pubKey, err := signer.PublicKey()
+	require.NoError(t, err)
+	keyHash, _, err := note.KeyHash(origin, pubKey)
+	require.NoError(t, err)
+
+	noteSigner := timestampedCheckpointSigner{
+		name:      origin,
+		keyHash:   keyHash,
+		timestamp: timestamp,
+		signer:    signer,
+	}
+	return buildSignedCheckpointWithSigner(t, noteSigner, origin, size, hash)
 }
 
 func TestTlogOriginFromBaseURL(t *testing.T) {
@@ -228,6 +302,21 @@ func TestParseCheckpoint_MLDSA(t *testing.T) {
 	assert.Equal(t, origin, parsedCp.Origin)
 	require.Len(t, timestamps, 1)
 	assert.False(t, timestamps[0].IsZero())
+}
+
+func TestParseCheckpoint_MLDSAZeroTimestamp(t *testing.T) {
+	privKey, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	require.NoError(t, err)
+
+	verifier, err := signature.LoadVerifier(privKey.Public(), 0)
+	require.NoError(t, err)
+	origin := "mock-origin"
+	rootHash := sha256.Sum256([]byte("mock-hash"))
+	checkpointBytes := buildSignedCheckpointWithTimestamp(t, privKey, origin, 10, rootHash[:], 0)
+
+	_, timestamps, err := parseCheckpoint(checkpointBytes, origin, verifier)
+	require.ErrorContains(t, err, "no verified timestamps found in ML-DSA checkpoint")
+	assert.Empty(t, timestamps)
 }
 
 func TestParseCheckpoint_Ed25519_Rejected(t *testing.T) {
