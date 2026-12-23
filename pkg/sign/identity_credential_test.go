@@ -93,7 +93,7 @@ func TestPublicKeyCredential(t *testing.T) {
 	mldsaPub, err := mldsa.NewPublicKey(mldsa.MLDSA44(), pk.PublicKey)
 	require.NoError(t, err)
 
-	leafOwnerHash := sha256.Sum256(append([]byte{0x06}, pk.PublicKey...))
+	leafOwnerHash := sha256.Sum256(append([]byte{0x01}, pk.PublicKey...))
 	doubleHash := sha256.Sum256(digest[:])
 	k1 := sha256.Sum256([]byte("context"))
 	kDoubleHash := sha256.Sum256(k1[:])

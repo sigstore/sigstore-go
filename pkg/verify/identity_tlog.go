@@ -45,7 +45,7 @@ const (
 	identityTransparencyDomainSeparator = "c2sp.org/idleaf-tlog"
 	identityLeafVersion                 = byte(0x01)
 	identityReceiptTypeNull             = byte(0x00)
-	identityReceiptTypeMLDSA44          = byte(0x06)
+	identityReceiptTypeMLDSA44          = byte(0x01)
 	contextClaimKey                     = "context"
 	maxExtraDataClaims                  = 64
 	maxExtraDataBytes                   = 64 * 1024

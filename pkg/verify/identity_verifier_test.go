@@ -273,7 +273,7 @@ func TestIdentityVerifier_Verify_Success_PublicKey(t *testing.T) {
 	assert.ErrorContains(t, err, "invalid ML-DSA-44 signature length")
 
 	// Signature over wrong ReceiptType is rejected
-	wrongReceiptPrefix := computeIdentityLeafPrefix(0x01, rawPubKey, msgHash, nil)
+	wrongReceiptPrefix := computeIdentityLeafPrefix(identityReceiptTypeNull, rawPubKey, msgHash, nil)
 	wrongReceiptSig, err := artifactPrivKey.Sign(rand.Reader, computeIdentitySignaturePayload(wrongReceiptPrefix), nil)
 	require.NoError(t, err)
 	_, err = verifier.Verify(&mockVerifiableEntity{
