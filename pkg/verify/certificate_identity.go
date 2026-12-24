@@ -105,7 +105,7 @@ func NewSANMatcher(sanValue string, regexpStr string) (SubjectAlternativeNameMat
 }
 
 // The default Regexp json marshal is quite ugly, so we override it here.
-func (s *SubjectAlternativeNameMatcher) MarshalJSON() ([]byte, error) {
+func (s SubjectAlternativeNameMatcher) MarshalJSON() ([]byte, error) {
 	return json.Marshal(&struct {
 		SubjectAlternativeName string `json:"subjectAlternativeName"`
 		Regexp                 string `json:"regexp,omitempty"`
@@ -142,7 +142,7 @@ func NewIssuerMatcher(issuerValue, regexpStr string) (IssuerMatcher, error) {
 	return IssuerMatcher{Issuer: issuerValue, Regexp: *r}, nil
 }
 
-func (i *IssuerMatcher) MarshalJSON() ([]byte, error) {
+func (i IssuerMatcher) MarshalJSON() ([]byte, error) {
 	return json.Marshal(&struct {
 		Issuer string `json:"issuer"`
 		Regexp string `json:"regexp,omitempty"`

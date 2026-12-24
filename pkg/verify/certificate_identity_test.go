@@ -15,6 +15,7 @@
 package verify
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/sigstore/sigstore-go/pkg/fulcio/certificate"
@@ -132,6 +133,46 @@ func TestThatCertIDsAreFullySpecified(t *testing.T) {
 
 	_, err = NewShortCertificateIdentity("", ActionsIssuerRegex, "", SigstoreSanRegex)
 	assert.Nil(t, err)
+}
+
+func TestCertificateIdentityJSONRoundTrip(t *testing.T) {
+	ci, err := NewShortCertificateIdentity("", "^https://token\\.example\\.com$", "", "^https://github\\.com/example/")
+	assert.NoError(t, err)
+
+	check := func(t *testing.T, back CertificateIdentity) {
+		t.Helper()
+		assert.Equal(t, ci.SubjectAlternativeName.Regexp.String(), back.SubjectAlternativeName.Regexp.String())
+		assert.Equal(t, ci.Issuer.Regexp.String(), back.Issuer.Regexp.String())
+	}
+
+	t.Run("value", func(t *testing.T) {
+		data, err := json.Marshal(ci)
+		assert.NoError(t, err)
+		assert.NotContains(t, string(data), `"regexp":{}`)
+		var back CertificateIdentity
+		assert.NoError(t, json.Unmarshal(data, &back))
+		check(t, back)
+	})
+
+	t.Run("pointer", func(t *testing.T) {
+		data, err := json.Marshal(&ci)
+		assert.NoError(t, err)
+		assert.NotContains(t, string(data), `"regexp":{}`)
+		var back CertificateIdentity
+		assert.NoError(t, json.Unmarshal(data, &back))
+		check(t, back)
+	})
+
+	t.Run("slice", func(t *testing.T) {
+		data, err := json.Marshal(CertificateIdentities{ci})
+		assert.NoError(t, err)
+		assert.NotContains(t, string(data), `"regexp":{}`)
+		var back CertificateIdentities
+		assert.NoError(t, json.Unmarshal(data, &back))
+		if assert.Len(t, back, 1) {
+			check(t, back[0])
+		}
+	})
 }
 
 func certIDForTesting(sanValue, sanRegex, issuer, issuerRegex, runnerEnv string) (CertificateIdentity, error) {
