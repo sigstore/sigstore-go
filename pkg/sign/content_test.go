@@ -19,6 +19,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
 	protocommon "github.com/sigstore/protobuf-specs/gen/pb-go/common/v1"
@@ -70,6 +71,53 @@ func Test_PlainData_DataReader(t *testing.T) {
 		pd := &PlainData{Data: data, DataReader: bytes.NewReader(data)}
 		_, err := pd.PreAuthEncodingReader()
 		require.Error(t, err)
+	})
+}
+
+func Test_PlainData_DataReaderReuse(t *testing.T) {
+	read := func(t *testing.T, pd *PlainData) string {
+		t.Helper()
+		r, err := pd.PreAuthEncodingReader()
+		require.NoError(t, err)
+		got, err := io.ReadAll(r)
+		require.NoError(t, err)
+		return string(got)
+	}
+
+	t.Run("reader at its end returns error", func(t *testing.T) {
+		pd := &PlainData{DataReader: bytes.NewReader(data)}
+		assert.Equal(t, "qwerty", read(t, pd))
+		_, err := pd.PreAuthEncodingReader()
+		assert.ErrorContains(t, err, "DataReader has already been read")
+	})
+
+	t.Run("rewound reader", func(t *testing.T) {
+		r := bytes.NewReader(data)
+		pd := &PlainData{DataReader: r}
+		for range 3 {
+			assert.Equal(t, "qwerty", read(t, pd))
+			_, err := r.Seek(0, io.SeekStart)
+			require.NoError(t, err)
+		}
+	})
+
+	t.Run("new reader", func(t *testing.T) {
+		pd := &PlainData{DataReader: strings.NewReader("first")}
+		assert.Equal(t, "first", read(t, pd))
+		pd.DataReader = strings.NewReader("second")
+		assert.Equal(t, "second", read(t, pd))
+	})
+
+	t.Run("empty artifact", func(t *testing.T) {
+		assert.Empty(t, read(t, &PlainData{DataReader: bytes.NewReader(nil)}))
+	})
+
+	t.Run("read error is returned", func(t *testing.T) {
+		pd := &PlainData{DataReader: bytes.NewReader(data)}
+		assert.Equal(t, "qwerty", read(t, pd))
+		pd.DataReader = iotest.ErrReader(assert.AnError)
+		_, err := pd.PreAuthEncodingReader()
+		assert.ErrorIs(t, err, assert.AnError)
 	})
 }
 

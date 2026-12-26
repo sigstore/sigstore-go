@@ -19,6 +19,7 @@ import (
 	"context"
 	"crypto"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -102,9 +103,12 @@ func (ta *TimestampAuthority) GetTimestamp(ctx context.Context, signature []byte
 		return nil, fmt.Errorf("timestamp authority returned %d: %s", response.StatusCode, string(body))
 	}
 
-	_, err = timestamp.ParseResponse(body)
+	ts, err := timestamp.ParseResponse(body)
 	if err != nil {
 		return nil, err
+	}
+	if ts.HashAlgorithm != crypto.SHA256 || !bytes.Equal(ts.HashedMessage, signatureHash[:]) {
+		return nil, errors.New("timestamp authority returned a timestamp for a different signature")
 	}
 
 	return body, nil
