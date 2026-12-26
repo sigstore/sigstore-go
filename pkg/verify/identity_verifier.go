@@ -50,6 +50,8 @@ type IdentityVerificationResult struct {
 	Timestamps       []time.Time
 	Statement        *in_toto.Statement
 	VerifiedIdentity *CertificateIdentity
+	// Certificate is a summary of the signing certificate. Only set by PKIVerifier.
+	Certificate *certificate.Summary
 	// PublicKey is the trusted key that verified the signature. Only set by KeyVerifier.
 	PublicKey crypto.PublicKey `json:"-"`
 }
@@ -367,6 +369,17 @@ func verifyPublicKeySignature(tm root.TrustedMaterial, artifactSig []byte, msgHa
 
 // PKIVerifier verifies PKI-based signatures backed by a certificate authority and
 // RFC 3161 timestamp authority without a transparency log.
+//
+// Every certificate in the signing certificate's chain must be ML-DSA, and must
+// be valid at every verified timestamp, including any above the threshold.
+//
+// Timestamp authorities are ignored if the trusted material doesn't have their
+// leaf certificate, or has a certificate for them that isn't ML-DSA. This is only
+// checked for root.SigstoreTimestampingAuthority. Custom implementations of
+// root.TimestampingAuthority need to check this themselves.
+//
+// SCTs aren't checked, because Fulcio doesn't upload ML-DSA certificates to a CT
+// log.
 type PKIVerifier struct {
 	trustedMaterial          root.TrustedMaterial
 	signedTimestampThreshold int
@@ -375,8 +388,9 @@ type PKIVerifier struct {
 // PKIVerifierOption configures a PKIVerifier.
 type PKIVerifierOption func(*PKIVerifier) error
 
-// WithPKISignedTimestamps configures PKIVerifier to require at least threshold
-// RFC 3161 signed timestamps. Defaults to 1 if not specified.
+// WithPKISignedTimestamps configures PKIVerifier to require RFC 3161 signed
+// timestamps from at least threshold different timestamp authorities. Defaults to
+// 1 if not specified.
 func WithPKISignedTimestamps(threshold int) PKIVerifierOption {
 	return func(v *PKIVerifier) error {
 		if threshold < 1 {
@@ -405,17 +419,92 @@ func NewPKIVerifier(trustedMaterial root.TrustedMaterial, options ...PKIVerifier
 }
 
 // Verify verifies a PKI-signed VerifiableEntity against the provided policy.
-func (v *PKIVerifier) Verify(_ VerifiableEntity, _ PolicyBuilder) (*IdentityVerificationResult, error) {
-	// TODO: Implement PKI verification by:
-	// 1. Extracting the artifact/DSSE digest and optional in-toto statement via extractIdentityArtifactDigest.
-	// 2. Verifying RFC 3161 signed timestamps against v.trustedMaterial.TimestampingAuthorities()
-	//    with v.signedTimestampThreshold via VerifySignedTimestampWithThreshold.
-	// 3. Verifying the leaf certificate chain against v.trustedMaterial.FulcioCertificateAuthorities()
-	//    at each verified timestamp via verifyLeafCertificate.
-	// 4. Summarizing the leaf certificate via certificate.SummarizeCertificate and verifying
-	//    certificate identities via policy.certificateIdentities.Verify.
-	// 5. Verifying the artifact signature against the leaf certificate's public key.
-	return nil, errNotImplemented
+//
+// The policy must include WithCertificateIdentity or WithoutIdentitiesUnsafe.
+// WithCertificateIdentity requires Fulcio's issuer extension. If your private CA
+// doesn't set it, use WithoutIdentitiesUnsafe and check Certificate in the
+// result yourself.
+func (v *PKIVerifier) Verify(entity VerifiableEntity, pb PolicyBuilder) (*IdentityVerificationResult, error) {
+	if entity == nil {
+		return nil, errors.New("entity must not be nil")
+	}
+	if !entity.HasCertificate() {
+		return nil, errors.New("entity was not signed with a certificate")
+	}
+
+	policy, err := pb.BuildConfig()
+	if err != nil {
+		return nil, fmt.Errorf("failed to build policy: %w", err)
+	}
+	if policy.RequireSigningKey() {
+		return nil, errors.New("expected key signature, not certificate")
+	}
+
+	artifactDigest, envelope, err := extractIdentityArtifactDigest(entity, policy)
+	if err != nil {
+		return nil, err
+	}
+	signature, err := entity.Signature()
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch signature: %w", err)
+	}
+	leafCert, intermediates, err := entity.Certificate()
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch certificate: %w", err)
+	}
+	if !isMLDSACertificate(leafCert) {
+		return nil, errors.New("signing certificate must have an ML-DSA public key")
+	}
+	if len(leafCert.EmailAddresses) == 0 && len(leafCert.URIs) == 0 {
+		return nil, errors.New("signing certificate must have an email or URI subject alternative name")
+	}
+	if err := pqc.ValidateCodeSigningCertificate(leafCert); err != nil {
+		return nil, err
+	}
+
+	timestamps, err := verifyMLDSASignedTimestamps(entity, signature, v.trustedMaterial, v.signedTimestampThreshold)
+	if err != nil {
+		return nil, fmt.Errorf("failed to verify signed timestamps: %w", err)
+	}
+
+	summary, err := certificate.SummarizeCertificate(leafCert)
+	if err != nil {
+		return nil, fmt.Errorf("failed to summarize certificate: %w", err)
+	}
+	for _, ts := range timestamps {
+		if err := verifyMLDSALeafCertificate(ts, leafCert, v.trustedMaterial, intermediates); err != nil {
+			return nil, fmt.Errorf("failed to verify leaf certificate: %w", err)
+		}
+	}
+
+	message := pqc.SignedMessage([sha256.Size]byte(artifactDigest))
+	if err := pqc.VerifySignature(leafCert.PublicKey, message, signature); err != nil {
+		return nil, fmt.Errorf("failed to verify signature: %w", err)
+	}
+
+	var verifiedIdentity *CertificateIdentity
+	if policy.RequireIdentities() {
+		verifiedIdentity, err = policy.certificateIdentities.Verify(summary)
+		if err != nil {
+			return nil, fmt.Errorf("failed to verify certificate identity: %w", err)
+		}
+	}
+
+	var statement *in_toto.Statement
+	if envelope != nil {
+		statement, err = verifyDSSEEnvelopeStatement(envelope, policy)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return &IdentityVerificationResult{
+		Verified:         true,
+		Timestamps:       timestamps,
+		Statement:        statement,
+		VerifiedIdentity: verifiedIdentity,
+		Certificate:      &summary,
+	}, nil
 }
 
 // KeyVerifier verifies managed key signatures without a transparency log, with
