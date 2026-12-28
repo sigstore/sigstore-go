@@ -63,7 +63,7 @@ jobs:
       - name: Set up Sigstore
         uses: sigstore/scaffolding/actions/setup-sigstore-env@main
       - name: Run e2e tests
-        run: go test -v -tags=e2e -skip=TestIdentitySignVerify ./test/e2e
+        run: go test -v -tags=e2e -skip='TestIdentitySignVerify|TestKeySignVerify|TestPKISignVerify' ./test/e2e
 
   e2e-identity:
     runs-on: ubuntu-24.04-firewall
@@ -93,3 +93,24 @@ jobs:
           PQC_REKOR_PUB_KEY_PATH: /tmp/rekor-tiles/tests/testdata/pki/mldsa-pub-key.pem
         run: go test -v -tags=e2e -run=TestIdentitySignVerify ./test/e2e
 
+  e2e-key-pki:
+    runs-on: ubuntu-24.04-firewall
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - name: Install Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: 'stable'
+      - name: Start OIDC provider, Fulcio and timestamp authority
+        run: ./test/e2e/start-key-pki-services.sh
+      - name: Run e2e tests
+        env:
+          PQC_OIDC_URL: http://localhost:8080
+          PQC_FULCIO_URL: http://localhost:5555
+          PQC_TSA_URL: http://localhost:3004
+        run: go test -v -tags=e2e -run='TestKeySignVerify|TestPKISignVerify' ./test/e2e

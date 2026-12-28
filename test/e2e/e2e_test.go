@@ -81,7 +81,7 @@ func TestSignVerify(t *testing.T) {
 	if oidcURL == "" {
 		t.Fatal("must set OIDC_URL")
 	}
-	token, err := getOIDCToken(oidcURL)
+	token, err := getOIDCToken(oidcURL + "/token")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,8 +290,8 @@ func getDigest(artifact []byte, hf crypto.Hash) []byte {
 }
 
 // getOIDCToken gets an OIDC token from the mock OIDC server.
-func getOIDCToken(issuer string) (string, error) {
-	resp, err := http.Get(issuer + "/token")
+func getOIDCToken(tokenURL string) (string, error) {
+	resp, err := http.Get(tokenURL)
 	if err != nil {
 		return "", err
 	}
@@ -375,7 +375,7 @@ func TestIdentitySignVerify(t *testing.T) {
 		rekorLog: pqcRekorLog,
 	}
 
-	token, err := getOIDCToken(identityOIDCURL)
+	token, err := getOIDCToken(identityOIDCURL + "/token")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -385,61 +385,65 @@ func TestIdentitySignVerify(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Run("identity_based_transparent_signing", func(t *testing.T) {
-		content := &sign.PlainData{
-			DataReader: bytes.NewReader(randomData),
-		}
-		cred := &sign.OIDCCredential{Token: token}
+	for name, newContent := range signableContents(randomData) {
+		t.Run("identity_based_transparent_signing_"+name, func(t *testing.T) {
+			cred := &sign.OIDCCredential{Token: token}
 
-		opts := sign.IdentityBundleOptions{
-			TransparencyLog: sign.NewIdentityRekorClient(identityRekorURL),
-			TrustedRoot:     mockRoot,
-		}
+			opts := sign.IdentityBundleOptions{
+				TransparencyLog: sign.NewIdentityRekorClient(identityRekorURL),
+				TrustedRoot:     mockRoot,
+			}
 
-		b, err := sign.IdentityBundle(content, cred, opts)
-		require.NoError(t, err)
-		require.NotNil(t, b)
+			b, err := sign.IdentityBundle(newContent(), cred, opts)
+			require.NoError(t, err)
+			require.NotNil(t, b)
 
-		result, err := verifyIdentityBundle(b, "http://fakeoidc:8080", defaultCertID, randomData, false, mockRoot)
-		require.NoError(t, err)
-		require.NotNil(t, result)
-		assert.True(t, result.Verified)
-		require.NotNil(t, result.VerifiedIdentity)
-		assert.Equal(t, defaultCertID, result.VerifiedIdentity.SubjectAlternativeName.SubjectAlternativeName)
-	})
+			result, err := verifyIdentityBundle(b, "http://fakeoidc:8080", defaultCertID, randomData, false, mockRoot)
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			assert.True(t, result.Verified)
+			assert.Equal(t, name == "dsse", result.Statement != nil)
+			require.NotNil(t, result.VerifiedIdentity)
+			assert.Equal(t, defaultCertID, result.VerifiedIdentity.SubjectAlternativeName.SubjectAlternativeName)
 
-	t.Run("key_based_transparent_signing", func(t *testing.T) {
-		content := &sign.PlainData{
-			DataReader: bytes.NewReader(randomData),
-		}
-		keypair, err := sign.NewMLDSAKeypair()
-		require.NoError(t, err)
+			_, err = verifyIdentityBundle(b, "http://fakeoidc:8080", defaultCertID, []byte("changed"), false, mockRoot)
+			assert.Error(t, err)
+		})
 
-		cred := &sign.PublicKeyCredential{
-			Keypair: keypair,
-		}
+		t.Run("key_based_transparent_signing_"+name, func(t *testing.T) {
+			keypair, err := sign.NewMLDSAKeypair()
+			require.NoError(t, err)
 
-		verifier, err := signature.LoadVerifier(keypair.GetPublicKey(), crypto.Hash(0))
-		require.NoError(t, err)
-		keyRoot := root.TrustedMaterialCollection{
-			mockRoot,
-			root.NewTrustedPublicKeyVerifiers(root.NewExpiringKey(verifier, time.Time{}, time.Time{})),
-		}
+			cred := &sign.PublicKeyCredential{
+				Keypair: keypair,
+			}
 
-		opts := sign.IdentityBundleOptions{
-			TransparencyLog: sign.NewIdentityRekorClient(identityRekorURL),
-			TrustedRoot:     keyRoot,
-		}
+			verifier, err := signature.LoadVerifier(keypair.GetPublicKey(), crypto.Hash(0))
+			require.NoError(t, err)
+			keyRoot := root.TrustedMaterialCollection{
+				mockRoot,
+				root.NewTrustedPublicKeyVerifiers(root.NewExpiringKey(verifier, time.Time{}, time.Time{})),
+			}
 
-		b, err := sign.IdentityBundle(content, cred, opts)
-		require.NoError(t, err)
-		require.NotNil(t, b)
+			opts := sign.IdentityBundleOptions{
+				TransparencyLog: sign.NewIdentityRekorClient(identityRekorURL),
+				TrustedRoot:     keyRoot,
+			}
 
-		result, err := verifyIdentityBundle(b, "", "", randomData, true, keyRoot)
-		require.NoError(t, err)
-		require.NotNil(t, result)
-		assert.True(t, result.Verified)
-	})
+			b, err := sign.IdentityBundle(newContent(), cred, opts)
+			require.NoError(t, err)
+			require.NotNil(t, b)
+
+			result, err := verifyIdentityBundle(b, "", "", randomData, true, keyRoot)
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			assert.True(t, result.Verified)
+			assert.Equal(t, name == "dsse", result.Statement != nil)
+
+			_, err = verifyIdentityBundle(b, "", "", []byte("changed"), true, keyRoot)
+			assert.Error(t, err)
+		})
+	}
 }
 
 func verifyIdentityBundle(b *bundleV2.Bundle, issuer, san string, artifact []byte, useKey bool, trustedRoot root.TrustedMaterial) (*verify.IdentityVerificationResult, error) {
