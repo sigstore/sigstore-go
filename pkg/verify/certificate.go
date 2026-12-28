@@ -28,17 +28,46 @@ func VerifyLeafCertificate(observerTimestamp time.Time, leafCert *x509.Certifica
 
 func verifyLeafCertificate(observerTimestamp time.Time, leafCert *x509.Certificate, trustedMaterial root.TrustedMaterial, intermediates []*x509.Certificate) ([][]*x509.Certificate, error) {
 	for _, ca := range trustedMaterial.FulcioCertificateAuthorities() {
-		if fca, ok := ca.(*root.FulcioCertificateAuthority); ok && len(intermediates) > 0 {
-			withIntermediates := *fca
-			withIntermediates.Intermediates = append([]*x509.Certificate{}, fca.Intermediates...)
-			withIntermediates.Intermediates = append(withIntermediates.Intermediates, intermediates...)
-			ca = &withIntermediates
-		}
-		chains, err := ca.Verify(leafCert, observerTimestamp)
+		chains, err := verifyLeafCertificateWithCA(observerTimestamp, leafCert, ca, intermediates)
 		if err == nil {
 			return chains, nil
 		}
 	}
 
 	return nil, errors.New("leaf certificate verification failed")
+}
+
+func verifyLeafCertificateWithCA(observerTimestamp time.Time, leafCert *x509.Certificate, ca root.CertificateAuthority, intermediates []*x509.Certificate) ([][]*x509.Certificate, error) {
+	if fca, ok := ca.(*root.FulcioCertificateAuthority); ok && len(intermediates) > 0 {
+		withIntermediates := *fca
+		withIntermediates.Intermediates = append([]*x509.Certificate{}, fca.Intermediates...)
+		withIntermediates.Intermediates = append(withIntermediates.Intermediates, intermediates...)
+		ca = &withIntermediates
+	}
+	return ca.Verify(leafCert, observerTimestamp)
+}
+
+// verifyMLDSALeafCertificate verifies that leafCert chains up to a trusted
+// certificate authority at the given time, and that every certificate in the
+// chain is ML-DSA. If a chain has a classical certificate, we keep looking for
+// one that doesn't.
+func verifyMLDSALeafCertificate(observerTimestamp time.Time, leafCert *x509.Certificate, trustedMaterial root.TrustedMaterial, intermediates []*x509.Certificate) error {
+	var foundClassicalChain bool
+	for _, ca := range trustedMaterial.FulcioCertificateAuthorities() {
+		chains, err := verifyLeafCertificateWithCA(observerTimestamp, leafCert, ca, intermediates)
+		if err != nil {
+			continue
+		}
+		for _, chain := range chains {
+			if len(chain) > 0 && allMLDSACertificates(chain) {
+				return nil
+			}
+			foundClassicalChain = true
+		}
+	}
+
+	if foundClassicalChain {
+		return errors.New("leaf certificate verification failed: every certificate in the chain must use ML-DSA")
+	}
+	return errors.New("leaf certificate verification failed")
 }

@@ -120,8 +120,10 @@ func TestNewPKIVerifier(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 2, v.signedTimestampThreshold)
 
+	_, err = v.Verify(nil, NewPolicy(WithoutArtifactUnsafe(), WithoutIdentitiesUnsafe()))
+	assert.ErrorContains(t, err, "entity must not be nil")
 	_, err = v.Verify(&BaseVerifiableEntity{}, NewPolicy(WithoutArtifactUnsafe(), WithoutIdentitiesUnsafe()))
-	assert.ErrorIs(t, err, errNotImplemented)
+	assert.ErrorContains(t, err, "entity was not signed with a certificate")
 }
 
 func TestNewKeyVerifier(t *testing.T) {

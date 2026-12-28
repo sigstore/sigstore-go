@@ -22,6 +22,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
+	"net/http"
 	"net/url"
 	"testing"
 	"time"
@@ -29,6 +30,7 @@ import (
 	"github.com/sigstore/sigstore-go/internal/pqc"
 	"github.com/sigstore/sigstore-go/internal/pqctest"
 	verifyBundle "github.com/sigstore/sigstore-go/pkg/bundle"
+	"github.com/sigstore/sigstore-go/pkg/root"
 	"github.com/sigstore/sigstore/pkg/cryptoutils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -182,6 +184,60 @@ func TestPKIBundle_Errors(t *testing.T) {
 			b, err := PKIBundle(tc.content, tc.keypair, tc.opts)
 			assert.ErrorContains(t, err, tc.want)
 			assert.Nil(t, b)
+		})
+	}
+}
+
+func TestPKIBundle_TrustedRoot(t *testing.T) {
+	provider := &testCA{t, pqctest.NewCA(t)}
+	tsa := pqctest.NewTSA(t, "https://tsa.example.com")
+	untrustedTSA := pqctest.NewTSA(t, "https://untrusted.example.com")
+	client := func(transport http.RoundTripper) *TimestampAuthority {
+		return NewTimestampAuthority(&TimestampAuthorityOptions{Transport: transport})
+	}
+	trusted := func(ca *root.FulcioCertificateAuthority) root.TrustedMaterial {
+		tr, err := root.NewTrustedRoot(root.TrustedRootMediaType01, []root.CertificateAuthority{ca}, nil,
+			[]root.TimestampingAuthority{&tsa.SigstoreTimestampingAuthority}, nil)
+		require.NoError(t, err)
+		return tr
+	}
+	fullCA := &root.FulcioCertificateAuthority{Root: provider.Root, Intermediates: provider.Intermediates, ValidityPeriodStart: provider.Root.NotBefore}
+	rootOnly := &root.FulcioCertificateAuthority{Root: provider.Root, ValidityPeriodStart: provider.Root.NotBefore}
+	otherCA := pqctest.NewCA(t)
+	otherCA.ValidityPeriodStart = otherCA.Root.NotBefore
+
+	for _, tc := range []struct {
+		name    string
+		opts    PKIBundleOptions
+		wantErr string
+	}{
+		{"certificate", PKIBundleOptions{CertificateProvider: provider, TrustedRoot: trusted(fullCA)}, ""},
+		{"certificate chain", PKIBundleOptions{CertificateChainProvider: provider, TrustedRoot: trusted(rootOnly)}, ""},
+		{"certificate without its intermediate", PKIBundleOptions{CertificateProvider: provider, TrustedRoot: trusted(rootOnly)}, "failed to verify leaf certificate"},
+		{"untrusted CA", PKIBundleOptions{CertificateProvider: provider, TrustedRoot: trusted(&otherCA.FulcioCertificateAuthority)}, "failed to verify leaf certificate"},
+		{"untrusted TSA", PKIBundleOptions{
+			CertificateProvider:  provider,
+			TrustedRoot:          trusted(fullCA),
+			TimestampAuthorities: []*TimestampAuthority{client(tsa), client(untrustedTSA)},
+		}, "threshold not met"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.opts.TimestampAuthorities == nil {
+				tc.opts.TimestampAuthorities = []*TimestampAuthority{client(tsa)}
+			}
+			for _, content := range []Content{
+				&PlainData{Data: []byte("hello world")},
+				&DSSEData{Data: []byte(`{"_type":"https://in-toto.io/Statement/v1"}`), PayloadType: "application/vnd.in-toto+json"},
+			} {
+				b, err := PKIBundle(content, newTestMLDSAKeypair(t, mldsa.MLDSA65()), tc.opts)
+				if tc.wantErr != "" {
+					assert.ErrorContains(t, err, tc.wantErr)
+					assert.Nil(t, b)
+					continue
+				}
+				require.NoError(t, err)
+				assert.NotNil(t, b)
+			}
 		})
 	}
 }

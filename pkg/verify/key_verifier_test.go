@@ -174,6 +174,7 @@ func TestKeyVerifier_Verify(t *testing.T) {
 				assert.Len(t, result.Timestamps, 1)
 				assert.Nil(t, result.Statement)
 				assert.Nil(t, result.VerifiedIdentity)
+				assert.Nil(t, result.Certificate)
 			}
 
 			payload, pae := statementPayload(testArtifact)
