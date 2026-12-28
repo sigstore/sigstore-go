@@ -15,6 +15,7 @@
 package sign
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
@@ -51,7 +52,10 @@ type PlainData struct {
 	// Deprecated: Use DataReader instead.
 	Data []byte
 	// Streams the artifact bytes. Cannot be set together with Data.
+	// To sign again, first rewind DataReader or set a new one.
 	DataReader io.Reader
+
+	readerUsed bool
 }
 
 func (pd *PlainData) PreAuthEncoding() []byte {
@@ -66,7 +70,18 @@ func (pd *PlainData) PreAuthEncodingReader() (io.Reader, error) {
 		return nil, errors.New("PlainData cannot specify both Data and DataReader")
 	}
 	if pd.DataReader != nil {
-		return pd.DataReader, nil
+		if !pd.readerUsed {
+			pd.readerUsed = true
+			return pd.DataReader, nil
+		}
+		// A reader at its end looks like an empty artifact, so don't sign it
+		r := bufio.NewReader(pd.DataReader)
+		if _, err := r.Peek(1); errors.Is(err, io.EOF) {
+			return nil, errors.New("DataReader has already been read")
+		} else if err != nil {
+			return nil, fmt.Errorf("reading DataReader: %w", err)
+		}
+		return r, nil
 	}
 	return bytes.NewReader(pd.Data), nil
 }

@@ -23,21 +23,57 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
+	"errors"
 
 	protocommon "github.com/sigstore/protobuf-specs/gen/pb-go/common/v1"
 )
 
-// MLDSAKeypair holds an ephemeral ML-DSA-44 signing keypair and its public key hint.
+// MLDSAKeypair holds an ephemeral ML-DSA signing keypair and its public key hint.
 type MLDSAKeypair struct {
-	hint    []byte
-	privKey *mldsa.PrivateKey
+	hint             []byte
+	privKey          *mldsa.PrivateKey
+	signingAlgorithm protocommon.PublicKeyDetails
 }
 
 var _ Keypair = (*MLDSAKeypair)(nil)
 
-// NewMLDSAKeypair generates an ephemeral ML-DSA-44 signing keypair with a SHA-256 key hint.
-func NewMLDSAKeypair() (*MLDSAKeypair, error) {
-	privKey, err := mldsa.GenerateKey(mldsa.MLDSA44())
+type mldsaKeypairOptions struct {
+	params mldsa.Parameters
+}
+
+// MLDSAKeypairOption configures the key that NewMLDSAKeypair generates.
+type MLDSAKeypairOption func(*mldsaKeypairOptions)
+
+// WithMLDSAParameters sets the ML-DSA parameter set, which can be ML-DSA-44,
+// ML-DSA-65 or ML-DSA-87. Defaults to ML-DSA-44, the only one that
+// IdentityBundle supports.
+func WithMLDSAParameters(params mldsa.Parameters) MLDSAKeypairOption {
+	return func(o *mldsaKeypairOptions) {
+		o.params = params
+	}
+}
+
+// NewMLDSAKeypair generates an ephemeral ML-DSA signing keypair with a SHA-256
+// key hint. The key is ML-DSA-44 by default.
+func NewMLDSAKeypair(opts ...MLDSAKeypairOption) (*MLDSAKeypair, error) {
+	o := mldsaKeypairOptions{params: mldsa.MLDSA44()}
+	for _, opt := range opts {
+		opt(&o)
+	}
+
+	var signingAlgorithm protocommon.PublicKeyDetails
+	switch o.params {
+	case mldsa.MLDSA44():
+		signingAlgorithm = protocommon.PublicKeyDetails_ML_DSA_44
+	case mldsa.MLDSA65():
+		signingAlgorithm = protocommon.PublicKeyDetails_ML_DSA_65
+	case mldsa.MLDSA87():
+		signingAlgorithm = protocommon.PublicKeyDetails_ML_DSA_87
+	default:
+		return nil, errors.New("unsupported ML-DSA parameter set")
+	}
+
+	privKey, err := mldsa.GenerateKey(o.params)
 	if err != nil {
 		return nil, err
 	}
@@ -50,8 +86,9 @@ func NewMLDSAKeypair() (*MLDSAKeypair, error) {
 	hint := []byte(base64.StdEncoding.EncodeToString(hashedBytes[:]))
 
 	return &MLDSAKeypair{
-		hint:    hint,
-		privKey: privKey,
+		hint:             hint,
+		privKey:          privKey,
+		signingAlgorithm: signingAlgorithm,
 	}, nil
 }
 
@@ -61,9 +98,9 @@ func (e *MLDSAKeypair) GetHashAlgorithm() protocommon.HashAlgorithm {
 	return protocommon.HashAlgorithm_HASH_ALGORITHM_UNSPECIFIED
 }
 
-// GetSigningAlgorithm returns the signing algorithm of the key (ML_DSA_44).
+// GetSigningAlgorithm returns the signing algorithm of the key, such as ML_DSA_44.
 func (e *MLDSAKeypair) GetSigningAlgorithm() protocommon.PublicKeyDetails {
-	return protocommon.PublicKeyDetails_ML_DSA_44
+	return e.signingAlgorithm
 }
 
 // GetHint returns the SHA-256 fingerprint of the public key.
@@ -72,9 +109,9 @@ func (e *MLDSAKeypair) GetHint() []byte {
 	return e.hint
 }
 
-// GetKeyAlgorithm returns the top-level key algorithm name ("ML-DSA-44").
+// GetKeyAlgorithm returns the top-level key algorithm name, such as "ML-DSA-44".
 func (e *MLDSAKeypair) GetKeyAlgorithm() string {
-	return "ML-DSA-44"
+	return e.privKey.PublicKey().Parameters().String()
 }
 
 // GetPublicKey returns the ML-DSA public key.
@@ -95,7 +132,7 @@ func (e *MLDSAKeypair) GetPublicKeyPem() (string, error) {
 	return string(pem.EncodeToMemory(block)), nil
 }
 
-// SignData signs data directly with the ML-DSA-44 private key and returns the signature and signed data.
+// SignData signs data directly with the ML-DSA private key and returns the signature and signed data.
 func (e *MLDSAKeypair) SignData(_ context.Context, data []byte) ([]byte, []byte, error) {
 	// ML-DSA signs data directly, not a pre-hashed digest.
 	signature, err := e.privKey.Sign(rand.Reader, data, nil)

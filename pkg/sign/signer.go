@@ -160,18 +160,12 @@ func Bundle(content Content, keypair Keypair, opts BundleOptions) (*protobundle.
 	}
 
 	if len(opts.TimestampAuthorities) > 0 {
-		for _, timestampAuthority := range opts.TimestampAuthorities {
-			timestampBytes, err := timestampAuthority.GetTimestamp(opts.Context, signature)
-			if err != nil {
-				return nil, err
-			}
-			signedTimestamp := &protocommon.RFC3161SignedTimestamp{
-				SignedTimestamp: timestampBytes,
-			}
-			if bundle.VerificationMaterial.TimestampVerificationData == nil {
-				bundle.VerificationMaterial.TimestampVerificationData = &protobundle.TimestampVerificationData{}
-			}
-			bundle.VerificationMaterial.TimestampVerificationData.Rfc3161Timestamps = append(bundle.VerificationMaterial.TimestampVerificationData.Rfc3161Timestamps, signedTimestamp)
+		signedTimestamps, err := requestTimestamps(opts.Context, opts.TimestampAuthorities, signature)
+		if err != nil {
+			return nil, err
+		}
+		bundle.VerificationMaterial.TimestampVerificationData = &protobundle.TimestampVerificationData{
+			Rfc3161Timestamps: signedTimestamps,
 		}
 
 		verifierOptions = append(verifierOptions, verify.WithSignedTimestamps(len(opts.TimestampAuthorities)))
@@ -244,6 +238,22 @@ func Bundle(content Content, keypair Keypair, opts BundleOptions) (*protobundle.
 	}
 
 	return bundle, nil
+}
+
+// requestTimestamps gets a timestamp for the signature from each authority. It
+// returns an error if any request fails.
+func requestTimestamps(ctx context.Context, authorities []*TimestampAuthority, signature []byte) ([]*protocommon.RFC3161SignedTimestamp, error) {
+	signedTimestamps := make([]*protocommon.RFC3161SignedTimestamp, 0, len(authorities))
+	for _, timestampAuthority := range authorities {
+		timestampBytes, err := timestampAuthority.GetTimestamp(ctx, signature)
+		if err != nil {
+			return nil, err
+		}
+		signedTimestamps = append(signedTimestamps, &protocommon.RFC3161SignedTimestamp{
+			SignedTimestamp: timestampBytes,
+		})
+	}
+	return signedTimestamps, nil
 }
 
 func protoHashAlgoToHash(alg protocommon.HashAlgorithm) (crypto.Hash, error) {

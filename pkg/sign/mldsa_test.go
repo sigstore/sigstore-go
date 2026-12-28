@@ -76,3 +76,32 @@ func TestMLDSAKeypair_Sign(t *testing.T) {
 	_, err = Bundle(&PlainData{Data: data}, keypair, BundleOptions{})
 	assert.ErrorContains(t, err, "ML-DSA keys are not supported for v0.3 bundles")
 }
+
+func TestNewMLDSAKeypair_WithMLDSAParameters(t *testing.T) {
+	for _, tc := range []struct {
+		params    mldsa.Parameters
+		algorithm protocommon.PublicKeyDetails
+		name      string
+	}{
+		{mldsa.MLDSA44(), protocommon.PublicKeyDetails_ML_DSA_44, "ML-DSA-44"},
+		{mldsa.MLDSA65(), protocommon.PublicKeyDetails_ML_DSA_65, "ML-DSA-65"},
+		{mldsa.MLDSA87(), protocommon.PublicKeyDetails_ML_DSA_87, "ML-DSA-87"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keypair, err := NewMLDSAKeypair(WithMLDSAParameters(tc.params))
+			require.NoError(t, err)
+			assert.Equal(t, tc.algorithm, keypair.GetSigningAlgorithm())
+			assert.Equal(t, tc.name, keypair.GetKeyAlgorithm())
+			pubKey := keypair.GetPublicKey().(*mldsa.PublicKey)
+			assert.Equal(t, tc.params, pubKey.Parameters())
+
+			data := []byte("test data to sign")
+			sig, _, err := keypair.SignData(context.Background(), data)
+			require.NoError(t, err)
+			assert.NoError(t, mldsa.Verify(pubKey, data, sig, nil))
+		})
+	}
+
+	_, err := NewMLDSAKeypair(WithMLDSAParameters(mldsa.Parameters{}))
+	assert.ErrorContains(t, err, "unsupported ML-DSA parameter set")
+}

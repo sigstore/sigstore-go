@@ -23,6 +23,7 @@ import (
 	"io"
 
 	bundleV2 "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v2"
+	"github.com/sigstore/sigstore-go/internal/pqc"
 	verifyBundle "github.com/sigstore/sigstore-go/pkg/bundle"
 	"github.com/sigstore/sigstore-go/pkg/root"
 	"github.com/sigstore/sigstore-go/pkg/verify"
@@ -43,8 +44,8 @@ type IdentityBundleOptions struct {
 // IdentityBundle creates a Bundle V2 using the transparent signature flow
 // with either an OIDC token or a public key credential.
 func IdentityBundle(content Content, cred IdentityCredential, opts IdentityBundleOptions) (*bundleV2.Bundle, error) {
-	if content == nil {
-		return nil, errors.New("content must not be nil")
+	if err := validateContent(content); err != nil {
+		return nil, err
 	}
 	if cred == nil {
 		return nil, errors.New("credential must not be nil")
@@ -52,32 +53,18 @@ func IdentityBundle(content Content, cred IdentityCredential, opts IdentityBundl
 	if opts.TransparencyLog == nil {
 		return nil, errors.New("transparency log is required for IdentityBundle")
 	}
-	if d, ok := content.(*DSSEData); ok && (d == nil || len(d.Data) == 0 || d.PayloadType == "") {
-		return nil, errors.New("DSSEData must have non-empty data and payload type")
-	}
 
 	ctx := opts.Context
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
-	var r io.Reader
-	if streamingContent, ok := content.(StreamingContent); ok {
-		var err error
-		r, err = streamingContent.PreAuthEncodingReader()
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		r = bytes.NewReader(content.PreAuthEncoding())
+	digest, err := hashContent(content)
+	if err != nil {
+		return nil, err
 	}
-	hasher := sha256.New()
-	if _, err := io.Copy(hasher, r); err != nil {
-		return nil, fmt.Errorf("hashing content: %w", err)
-	}
-	digest := hasher.Sum(nil)
 
-	req, err := cred.ToIdentityRequestV001(ctx, digest)
+	req, err := cred.ToIdentityRequestV001(ctx, digest[:])
 	if err != nil {
 		return nil, fmt.Errorf("failed to create identity request: %w", err)
 	}
@@ -96,21 +83,11 @@ func IdentityBundle(content Content, cred IdentityCredential, opts IdentityBundl
 		}
 	}
 
-	bundle := &bundleV2.Bundle{
-		MediaType: bundleV20MediaType,
-		VerificationMaterial: &bundleV2.VerificationMaterial{
-			Content: &bundleV2.VerificationMaterial_TransparencyLogProof{
-				TransparencyLogProof: proof,
-			},
+	bundle := newBundleV2(content, &bundleV2.VerificationMaterial{
+		Content: &bundleV2.VerificationMaterial_TransparencyLogProof{
+			TransparencyLogProof: proof,
 		},
-	}
-
-	if d, ok := content.(*DSSEData); ok {
-		bundle.Payload = &bundleV2.Payload{
-			Payload:     d.Data,
-			PayloadType: d.PayloadType,
-		}
-	}
+	})
 
 	if opts.TrustedRoot != nil {
 		iv, err := verify.NewIdentityVerifier(opts.TrustedRoot)
@@ -121,10 +98,6 @@ func IdentityBundle(content Content, cred IdentityCredential, opts IdentityBundl
 		if err != nil {
 			return nil, err
 		}
-		artifactOpts := verify.WithoutArtifactUnsafe()
-		if bundle.GetPayload() == nil {
-			artifactOpts = verify.WithArtifactDigest("sha256", digest)
-		}
 		var policyOpts []verify.PolicyOption
 		if pk := req.GetPublicKey(); pk != nil {
 			policyOpts = append(policyOpts, verify.WithKey())
@@ -134,13 +107,58 @@ func IdentityBundle(content Content, cred IdentityCredential, opts IdentityBundl
 		} else {
 			policyOpts = append(policyOpts, verify.WithoutIdentitiesUnsafe())
 		}
-		policy := verify.NewPolicy(artifactOpts, policyOpts...)
+		policy := verify.NewPolicy(selfVerifyArtifactPolicy(bundle, digest), policyOpts...)
 		if _, err := iv.Verify(b, policy); err != nil {
 			return nil, err
 		}
 	}
 
 	return bundle, nil
+}
+
+func validateContent(content Content) error {
+	if content == nil {
+		return errors.New("content must not be nil")
+	}
+	if d, ok := content.(*DSSEData); ok && (d == nil || len(d.Data) == 0 || d.PayloadType == "") {
+		return errors.New("DSSEData must have non-empty data and payload type")
+	}
+	return nil
+}
+
+// hashContent returns the SHA-256 digest of the artifact or DSSE
+// pre-authentication encoding. StreamingContent is hashed as it's read.
+func hashContent(content Content) ([sha256.Size]byte, error) {
+	var r io.Reader
+	if streamingContent, ok := content.(StreamingContent); ok {
+		var err error
+		r, err = streamingContent.PreAuthEncodingReader()
+		if err != nil {
+			return [sha256.Size]byte{}, err
+		}
+	} else {
+		r = bytes.NewReader(content.PreAuthEncoding())
+	}
+	hasher := sha256.New()
+	if _, err := io.Copy(hasher, r); err != nil {
+		return [sha256.Size]byte{}, fmt.Errorf("hashing content: %w", err)
+	}
+	return [sha256.Size]byte(hasher.Sum(nil)), nil
+}
+
+// newBundleV2 creates a v2 bundle. The payload is only set for DSSE content.
+func newBundleV2(content Content, material *bundleV2.VerificationMaterial) *bundleV2.Bundle {
+	bundle := &bundleV2.Bundle{
+		MediaType:            bundleV20MediaType,
+		VerificationMaterial: material,
+	}
+	if d, ok := content.(*DSSEData); ok {
+		bundle.Payload = &bundleV2.Payload{
+			Payload:     d.Data,
+			PayloadType: d.PayloadType,
+		}
+	}
+	return bundle
 }
 
 type PKIBundleOptions struct {
@@ -176,6 +194,101 @@ type KeyBundleOptions struct {
 
 // KeyBundle creates a Bundle V2 using a managed signing keypair, with optional
 // RFC 3161 timestamps and without logging to a transparency log.
-func KeyBundle(_ Content, _ Keypair, _ KeyBundleOptions) (*bundleV2.Bundle, error) {
-	return nil, errors.New("not implemented")
+//
+// The keypair must be ML-DSA-44, ML-DSA-65 or ML-DSA-87. The bundle doesn't
+// include the public key or a key hint, so verifiers need to have the key
+// already.
+func KeyBundle(content Content, keypair Keypair, opts KeyBundleOptions) (*bundleV2.Bundle, error) {
+	if err := validateContent(content); err != nil {
+		return nil, err
+	}
+	if err := validateMLDSAKeypair(keypair); err != nil {
+		return nil, err
+	}
+
+	ctx := opts.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	digest, err := hashContent(content)
+	if err != nil {
+		return nil, err
+	}
+	signature, err := signDigestV2(ctx, keypair, digest)
+	if err != nil {
+		return nil, err
+	}
+
+	publicKey := &bundleV2.PublicKey{
+		Signature: &bundleV2.Signature{Signature: signature},
+	}
+	if len(opts.TimestampAuthorities) > 0 {
+		signedTimestamps, err := requestTimestamps(ctx, opts.TimestampAuthorities, signature)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get signed timestamp: %w", err)
+		}
+		publicKey.Timestamps = &bundleV2.TimestampVerificationData{Rfc3161Timestamps: signedTimestamps}
+	}
+
+	bundle := newBundleV2(content, &bundleV2.VerificationMaterial{
+		Content: &bundleV2.VerificationMaterial_PublicKey{PublicKey: publicKey},
+	})
+
+	if opts.TrustedRoot != nil {
+		var verifierOpts []verify.KeyVerifierOption
+		if len(opts.TimestampAuthorities) > 0 {
+			verifierOpts = append(verifierOpts, verify.WithKeySignedTimestamps(len(opts.TimestampAuthorities)))
+		}
+		kv, err := verify.NewKeyVerifier(opts.TrustedRoot, verifierOpts...)
+		if err != nil {
+			return nil, err
+		}
+		b, err := verifyBundle.NewBundleV2(bundle)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := kv.Verify(b, verify.NewPolicy(selfVerifyArtifactPolicy(bundle, digest), verify.WithKey())); err != nil {
+			return nil, err
+		}
+	}
+
+	return bundle, nil
+}
+
+func validateMLDSAKeypair(keypair Keypair) error {
+	if keypair == nil {
+		return errors.New("keypair must not be nil")
+	}
+	if _, err := pqc.ValidatePublicKey(keypair.GetPublicKey()); err != nil {
+		return fmt.Errorf("invalid keypair: %w", err)
+	}
+	return nil
+}
+
+// signDigestV2 signs the domain-separated message for a digest and checks the
+// signature with the keypair's public key.
+func signDigestV2(ctx context.Context, keypair Keypair, digest [sha256.Size]byte) ([]byte, error) {
+	message := pqc.SignedMessage(digest)
+	signature, _, err := keypair.SignData(ctx, message)
+	if err != nil {
+		return nil, fmt.Errorf("failed to sign: %w", err)
+	}
+	// Key and PKI bundles are not uploaded to a transparency log, which would
+	// otherwise reject an invalid signature. This catches Keypair implementations
+	// that sign the wrong bytes, such as a hash of the message.
+	if err := pqc.VerifySignature(keypair.GetPublicKey(), message, signature); err != nil {
+		return nil, fmt.Errorf("keypair returned a signature that does not verify: %w", err)
+	}
+	return signature, nil
+}
+
+// selfVerifyArtifactPolicy returns the artifact policy for verifying a bundle
+// right after signing it. For DSSE, there's no artifact to compare with the
+// statement's subjects.
+func selfVerifyArtifactPolicy(bundle *bundleV2.Bundle, digest [sha256.Size]byte) verify.ArtifactPolicyOption {
+	if bundle.GetPayload() != nil {
+		return verify.WithoutArtifactUnsafe()
+	}
+	return verify.WithArtifactDigest("sha256", digest[:])
 }

@@ -19,23 +19,43 @@ import (
 	"context"
 	"crypto"
 	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/asn1"
 	"errors"
 	"io"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/digitorus/timestamp"
+	"github.com/sigstore/timestamp-authority/v2/pkg/x509/testutils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func getTSAResponse(req []byte) (*http.Response, error) {
-	virtualSigstoreOnce.Do(setupVirtualSigstore)
-	if virtualSigstoreErr != nil {
-		return nil, virtualSigstoreErr
+func getTSAResponse(reqBytes []byte) (*http.Response, error) {
+	req, err := timestamp.ParseRequest(reqBytes)
+	if err != nil {
+		return nil, err
 	}
+	return newTSAResponse(req.HashAlgorithm, req.HashedMessage)
+}
 
-	tsBytes, err := virtualSigstore.TimestampResponse(req)
+func newTSAResponse(hashAlgorithm crypto.Hash, hashedMessage []byte) (*http.Response, error) {
+	root, rootKey, err := testutils.GenerateRootCa()
+	if err != nil {
+		return nil, err
+	}
+	leaf, leafKey, err := testutils.GenerateLeafCert(root, rootKey)
+	if err != nil {
+		return nil, err
+	}
+	tsBytes, err := (&timestamp.Timestamp{
+		HashAlgorithm: hashAlgorithm,
+		HashedMessage: hashedMessage,
+		Time:          time.Now(),
+		Policy:        asn1.ObjectIdentifier{1, 2, 3, 4},
+	}).CreateResponseWithOpts(leaf, leafKey, crypto.SHA256)
 	if err != nil {
 		return nil, err
 	}
@@ -194,4 +214,42 @@ func Test_GetTimestamp(t *testing.T) {
 	assert.Nil(t, resp)
 	assert.ErrorContains(t, err, "timestamp authority returned 500")
 	assert.Equal(t, 1, noRetryClient.Attempts)
+}
+
+// fixedHashTSA returns timestamps for a fixed hash, whatever was requested.
+type fixedHashTSA struct {
+	hashAlgorithm crypto.Hash
+	hashedMessage []byte
+}
+
+func (f *fixedHashTSA) RoundTrip(*http.Request) (*http.Response, error) {
+	return newTSAResponse(f.hashAlgorithm, f.hashedMessage)
+}
+
+func Test_GetTimestamp_ChecksHash(t *testing.T) {
+	signature := []byte("somestuff")
+	sha256Hash := sha256.Sum256(signature)
+	sha512Hash := sha512.Sum512(signature)
+	otherHash := sha256.Sum256([]byte("other"))
+
+	for _, tc := range []struct {
+		name    string
+		tsa     *fixedHashTSA
+		wantErr string
+	}{
+		{"same signature", &fixedHashTSA{crypto.SHA256, sha256Hash[:]}, ""},
+		{"other signature", &fixedHashTSA{crypto.SHA256, otherHash[:]}, "timestamp for a different signature"},
+		{"other hash algorithm", &fixedHashTSA{crypto.SHA512, sha512Hash[:]}, "timestamp for a different signature"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := NewTimestampAuthority(&TimestampAuthorityOptions{Transport: tc.tsa}).GetTimestamp(context.Background(), signature)
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr)
+				assert.Nil(t, resp)
+				return
+			}
+			assert.NoError(t, err)
+			assert.NotNil(t, resp)
+		})
+	}
 }
