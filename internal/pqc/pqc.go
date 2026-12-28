@@ -20,8 +20,10 @@ import (
 	"crypto"
 	"crypto/mldsa"
 	"crypto/sha256"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/sigstore/sigstore/pkg/cryptoutils"
 )
@@ -64,6 +66,23 @@ func VerifySignature(pub crypto.PublicKey, message, signature []byte) error {
 	}
 	if err := mldsa.Verify(key, message, signature, nil); err != nil {
 		return errors.New("invalid ML-DSA signature")
+	}
+	return nil
+}
+
+// ValidateCodeSigningCertificate checks that a leaf certificate can be used for
+// code signing. x509.Certificate.Verify doesn't check most of this. For example,
+// it accepts a certificate without extended key usages for any purpose.
+func ValidateCodeSigningCertificate(cert *x509.Certificate) error {
+	if cert.IsCA {
+		return errors.New("signing certificate must not be a CA certificate")
+	}
+	// The key usage is 0 if the certificate doesn't have the extension
+	if cert.KeyUsage != 0 && cert.KeyUsage&x509.KeyUsageDigitalSignature == 0 {
+		return errors.New("signing certificate must allow digital signatures")
+	}
+	if !slices.Contains(cert.ExtKeyUsage, x509.ExtKeyUsageCodeSigning) {
+		return errors.New("signing certificate must have the code signing extended key usage")
 	}
 	return nil
 }

@@ -91,39 +91,19 @@ func Bundle(content Content, keypair Keypair, opts BundleOptions) (*protobundle.
 	var verifierPEM []byte
 	switch {
 	case opts.CertificateChainProvider != nil:
-		certificateChain, err := opts.CertificateChainProvider.GetCertificateChain(opts.Context, keypair, opts.CertificateProviderOptions)
+		certificateChain, err := requestCertificateChain(opts.Context, opts.CertificateChainProvider, keypair, opts.CertificateProviderOptions)
 		if err != nil {
 			return nil, err
 		}
-		if len(certificateChain) == 0 {
-			return nil, errors.New("certificates provider returned no certificates")
-		}
-
-		certificateChainProto := &protocommon.X509CertificateChain{}
-		certificateChainProto.Certificates = append(certificateChainProto.Certificates, &protocommon.X509Certificate{
-			RawBytes: certificateChain[0],
-		})
-		for _, certBytes := range certificateChain[1:] {
-			parsed, err := x509.ParseCertificate(certBytes)
-			if err != nil {
-				return nil, err
-			}
-			if certificate.IsSelfSigned(parsed) {
-				return nil, errors.New("certificate chain must not contain a self-signed (root) certificate")
-			}
-			certificateChainProto.Certificates = append(certificateChainProto.Certificates, &protocommon.X509Certificate{
-				RawBytes: certBytes,
-			})
-		}
 		bundle.VerificationMaterial = &protobundle.VerificationMaterial{
 			Content: &protobundle.VerificationMaterial_X509CertificateChain{
-				X509CertificateChain: certificateChainProto,
+				X509CertificateChain: &protocommon.X509CertificateChain{Certificates: certificateChain},
 			},
 		}
 
 		verifierPEM = pem.EncodeToMemory(&pem.Block{
 			Type:  "CERTIFICATE",
-			Bytes: certificateChain[0],
+			Bytes: certificateChain[0].RawBytes,
 		})
 	case opts.CertificateProvider != nil:
 		pubKeyBytes, err := opts.CertificateProvider.GetCertificate(opts.Context, keypair, opts.CertificateProviderOptions)
@@ -238,6 +218,33 @@ func Bundle(content Content, keypair Keypair, opts BundleOptions) (*protobundle.
 	}
 
 	return bundle, nil
+}
+
+// requestCertificateChain gets a certificate chain, starting with the leaf. It
+// returns an error if the chain is empty or includes a root certificate.
+func requestCertificateChain(ctx context.Context, provider CertificateChainProvider, keypair Keypair, opts *CertificateProviderOptions) ([]*protocommon.X509Certificate, error) {
+	certificateChain, err := provider.GetCertificateChain(ctx, keypair, opts)
+	if err != nil {
+		return nil, err
+	}
+	if len(certificateChain) == 0 {
+		return nil, errors.New("certificates provider returned no certificates")
+	}
+
+	certificates := make([]*protocommon.X509Certificate, 0, len(certificateChain))
+	for i, certBytes := range certificateChain {
+		if i > 0 {
+			parsed, err := x509.ParseCertificate(certBytes)
+			if err != nil {
+				return nil, err
+			}
+			if certificate.IsSelfSigned(parsed) {
+				return nil, errors.New("certificate chain must not contain a self-signed (root) certificate")
+			}
+		}
+		certificates = append(certificates, &protocommon.X509Certificate{RawBytes: certBytes})
+	}
+	return certificates, nil
 }
 
 // requestTimestamps gets a timestamp for the signature from each authority. It

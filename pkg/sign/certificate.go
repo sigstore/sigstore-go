@@ -113,7 +113,7 @@ func NewFulcio(opts *FulcioOptions) *Fulcio {
 
 // Returns DER-encoded code signing certificate
 func (f *Fulcio) GetCertificate(ctx context.Context, keypair Keypair, opts *CertificateProviderOptions) ([]byte, error) {
-	if opts.IDToken == "" {
+	if opts == nil || opts.IDToken == "" {
 		return nil, errors.New("fetching certificate from Fulcio requires IDToken to be set")
 	}
 

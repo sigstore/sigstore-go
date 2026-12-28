@@ -20,6 +20,7 @@ import (
 	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"testing"
 
@@ -68,4 +69,34 @@ func TestValidatePublicKey(t *testing.T) {
 	assert.Error(t, err)
 	_, err = ValidatePublicKey(&mldsa.PublicKey{})
 	assert.Error(t, err)
+}
+
+func TestValidateCodeSigningCertificate(t *testing.T) {
+	codeSigning := []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning}
+	for _, tc := range []struct {
+		name string
+		cert *x509.Certificate
+		want string
+	}{
+		{"digital signature", &x509.Certificate{KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: codeSigning}, ""},
+		{"several usages", &x509.Certificate{
+			KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageContentCommitment,
+			ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageCodeSigning},
+		}, ""},
+		{"no key usage", &x509.Certificate{ExtKeyUsage: codeSigning}, ""},
+		{"other key usage", &x509.Certificate{KeyUsage: x509.KeyUsageKeyEncipherment, ExtKeyUsage: codeSigning}, "must allow digital signatures"},
+		{"CA", &x509.Certificate{IsCA: true, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: codeSigning}, "must not be a CA certificate"},
+		{"no extended key usage", &x509.Certificate{KeyUsage: x509.KeyUsageDigitalSignature}, "must have the code signing extended key usage"},
+		{"other extended key usage", &x509.Certificate{ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}, "must have the code signing extended key usage"},
+		{"any extended key usage", &x509.Certificate{ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}}, "must have the code signing extended key usage"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateCodeSigningCertificate(tc.cert)
+			if tc.want != "" {
+				assert.ErrorContains(t, err, tc.want)
+				return
+			}
+			assert.NoError(t, err)
+		})
+	}
 }
