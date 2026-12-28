@@ -1,40 +1,61 @@
-# ML-DSA Transparent Signatures Example
+# v2 Bundle Signing Example
 
-This example demonstrates how to use the `IdentityBundle` API in `pkg/sign` to sign an artifact using the ML-DSA Transparent Signatures flow against the Sigstore PQC staging instance (or a custom `SigningConfig`/`TrustedRoot`). It produces a v2.0 Bundle containing the identity transparency log proof (and signature when signing with a keypair).
+This example signs an artifact with ML-DSA and writes a v2.0 bundle. `--flow` selects one of the three signing functions in `pkg/sign`:
 
-## Overview
+| Flow | Function | Signs with | Transparency log | Signed timestamp |
+| --- | --- | --- | --- | --- |
+| `--flow=identity` (default) | `IdentityBundle` | An OIDC identity or a key | Yes | Not used |
+| `--flow=key` | `KeyBundle` | A key that verifiers already trust | No | Optional |
+| `--flow=pki` | `PKIBundle` | A certificate from Fulcio | No | Required |
 
-The example performs the following steps:
-1. Fetches the `SigningConfig` and `TrustedRoot` from the Sigstore PQC staging TUF repository (`https://tuf.v2.sigstage.dev`) by default, or loads them from local files.
-2. Selects an identity transparency log (`majorApiVersion: 3`) from the `SigningConfig`.
-3. Runs an interactive browser-based OIDC login against the `SigningConfig`'s OIDC provider by default, or generates an ephemeral ML-DSA-44 signing keypair when `--pub-key-out` is specified.
-4. Submits the artifact digest and credential to the identity transparency log and self-verifies the resulting bundle against the `TrustedRoot`.
-5. Writes the resulting Sigstore v2.0 bundle to `bundle.json` (configurable via `-o`/`--out`, or `-` for stdout), and prints the logged OIDC `issuer` and `identity` (or writes the PEM-encoded public key when `--pub-key-out` is set).
+First, create a file to sign:
 
-## Running the Example
+```bash
+head -c 128 < /dev/urandom > artifact
+```
 
-1. Create a sample file to sign:
-   ```bash
-   head -c 128 < /dev/urandom > artifact
-   ```
+If the file is an in-toto statement, add `--in-toto` to sign it as a DSSE envelope. Use [sigstore-go-v2-verification](../sigstore-go-v2-verification/README.md) to verify the bundle.
 
-2. Sign interactively with OIDC (opens a browser to authenticate, prints the logged issuer/identity, and writes `bundle.json`):
-   ```bash
-   go run ./examples/sigstore-go-v2-signing -o bundle.json artifact
-   ```
+## Sign with an identity
 
-   Or sign with a generated ML-DSA-44 keypair instead of OIDC (writing the PEM public key to `pubkey.pem`):
-   ```bash
-   go run ./examples/sigstore-go-v2-signing --pub-key-out=pubkey.pem -o bundle.json artifact
-   ```
+By default, the example logs signatures to the Sigstore PQC staging instance (`https://tuf.v2.sigstage.dev`). To sign with an OIDC identity, log in with a browser:
 
-   You can also point to a custom or local deployment with `--signing-config` and `--trusted-root`.
+```bash
+go run ./examples/sigstore-go-v2-signing -o bundle.json artifact
+```
 
-3. Verify the resulting bundle with the transparent verification example:
-   ```bash
-   # For OIDC signing:
-   go run ./examples/sigstore-go-v2-verification --expected-issuer=<issuer> --expected-identity=<identity> bundle.json artifact
+This prints the logged `issuer` and `identity`, which you need for verification. To skip the browser, pass a token with `--id-token`.
 
-   # For keypair signing:
-   go run ./examples/sigstore-go-v2-verification --pub-key=pubkey.pem bundle.json artifact
-   ```
+To sign with a generated ML-DSA-44 key instead, set where to write its public key:
+
+```bash
+go run ./examples/sigstore-go-v2-signing --pub-key-out=pubkey.pem -o bundle.json artifact
+```
+
+Use `--signing-config` and `--trusted-root` for a custom or local deployment. The signing config must have an identity transparency log (`majorApiVersion: 3`).
+
+## Sign with a key
+
+Generate an ML-DSA-44 key, sign, and write the public key for the verifier:
+
+```bash
+go run ./examples/sigstore-go-v2-signing --flow=key --pub-key-out=pubkey.pem -o bundle.json artifact
+```
+
+The private key is discarded after signing. To sign with a key that you keep, such as one in a KMS, implement the `sign.Keypair` interface and pass it to `KeyBundle`.
+
+Add `--tsa-url` to include a signed timestamp.
+
+## Sign with a certificate
+
+Fulcio and the timestamp authority must both use ML-DSA for their whole certificate chain. To start local ones, along with an OIDC provider, run `./test/e2e/start-key-pki-services.sh`. Then sign:
+
+```bash
+go run ./examples/sigstore-go-v2-signing --flow=pki \
+  --fulcio-url=http://localhost:5555 \
+  --id-token="$(curl -s 'http://localhost:8080/token?issuer=http://localhost:8080')" \
+  --tsa-url=http://localhost:3004/api/v1/timestamp \
+  -o bundle.json artifact
+```
+
+With `--flow=key` and `--flow=pki`, pass `--trusted-root` to verify the bundle before it is written. To create one for the local services, see [Create a trusted root](../sigstore-go-v2-verification/README.md#create-a-trusted-root).
