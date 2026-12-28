@@ -335,3 +335,63 @@ func main() {
 ```
 
 To explore a more advanced/configurable verification process, see the CLI implementation in [`examples/sigstore-go-verification/main.go`](../examples/sigstore-go-verification/main.go).
+
+## Post-quantum verification
+
+Bundles signed with ML-DSA use the v2 format. Load them with `bundle.LoadJSONFromPathV2` and choose the verifier that matches how they were signed:
+
+- `IdentityVerifier` for bundles from `sign.IdentityBundle`, which contain a transparency log proof
+- `KeyVerifier` for bundles from `sign.KeyBundle`
+- `PKIVerifier` for bundles from `sign.PKIBundle`
+
+All three take the same policies as `Verifier`, except that `WithArtifactDigest` only accepts a SHA-256 digest unless the bundle contains a DSSE envelope.
+
+### Verifying with a key
+
+Pass the trusted key with `root.NewTrustedPublicKeyVerifiers`, and give `NewKeyVerifier` an option that sets when the key must have been valid:
+
+- `WithKeySignedTimestamps(n)` checks the key's validity period at the time of each signed timestamp, and requires at least `n` of them. Choose this if keys are rotated.
+- `WithKeyCurrentTime()` checks the validity period at the current time. Signatures stop verifying once the key expires. It can be combined with `WithKeySignedTimestamps`.
+- `WithKeyNoObserverTimestamps()` ignores the validity period.
+
+There is no default, and the current time is only used if you ask for it. For example, to require one timestamp:
+
+```go
+	keyVerifier, err := signature.LoadVerifier(publicKey, crypto.Hash(0))
+	if err != nil {
+		panic(err)
+	}
+
+	trustedMaterial := root.TrustedMaterialCollection{
+		trustedRoot, // contains the timestamp authority
+		root.NewTrustedPublicKeyVerifiers(root.NewExpiringKey(keyVerifier, validFrom, validUntil)),
+	}
+
+	verifier, err := verify.NewKeyVerifier(trustedMaterial, verify.WithKeySignedTimestamps(1))
+	if err != nil {
+		panic(err)
+	}
+
+	result, err := verifier.Verify(b, verify.NewPolicy(verify.WithArtifact(artifact), verify.WithKey()))
+```
+
+If you trust keys from more than one signer, check `PublicKey` in the result to see which key verified the signature.
+
+### Verifying with a certificate
+
+`PKIVerifier` requires at least one signed timestamp and checks that the certificate was valid at that time. Set `WithPKISignedTimestamps(n)` to require timestamps from at least `n` different timestamp authorities. The result includes a summary of the certificate.
+
+```go
+	verifier, err := verify.NewPKIVerifier(trustedRoot)
+	if err != nil {
+		panic(err)
+	}
+
+	result, err := verifier.Verify(b, verify.NewPolicy(verify.WithArtifact(artifact), verify.WithCertificateIdentity(certID)))
+```
+
+### Trusted root requirements
+
+`KeyVerifier` and `PKIVerifier` only trust a certificate or timestamp authority if every certificate in its chain uses ML-DSA. The trusted root must also list the timestamp authority's own certificate, not only its issuers.
+
+See [sigstore-go-v2-verification](../examples/sigstore-go-v2-verification/README.md) for an example of all three verifiers.

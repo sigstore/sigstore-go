@@ -50,6 +50,36 @@ And then optionally:
 
 See [sigstore-go-signing](../examples/sigstore-go-signing/main.go) for an example of how to use this interface.
 
+## Post-quantum signing
+
+Three functions sign with ML-DSA and return a v2 bundle:
+
+| Function | Verifiers trust | Transparency log | Signed timestamps |
+| --- | --- | --- | --- |
+| `IdentityBundle` | An OIDC identity or a key | Required | Not used |
+| `KeyBundle` | A key they already have | None | Optional |
+| `PKIBundle` | An identity in a certificate from Fulcio or a private CA | None | At least one |
+
+Use `IdentityBundle` if you want signatures to be publicly logged. Without a log, nobody can monitor for unexpected use of a key or identity.
+
+`KeyBundle` and `PKIBundle` accept ML-DSA-44, ML-DSA-65 and ML-DSA-87 keys, while `IdentityBundle` accepts only ML-DSA-44. `NewMLDSAKeypair` generates an ML-DSA-44 key unless you set another size with `WithMLDSAParameters`. To sign with an existing key, such as one in a KMS, implement the `Keypair` interface.
+
+The bundle from `KeyBundle` does not identify which key signed it, so distribute the public key separately. Add a timestamp authority if you plan to rotate the key, since a timestamp lets verifiers accept signatures made before the key expired.
+
+### Using a private certificate authority
+
+Every certificate from the certificate authority must use ML-DSA, including the root. `PKIBundle` returns an error if the leaf or an intermediate was signed by a classical key, such as ECDSA.
+
+With `PKIBundleOptions.CertificateProvider`, the certificate authority must implement Fulcio's request API and certificate profile. If yours does not, implement `CertificateChainProvider`, which returns the leaf certificate and any intermediates. In that case, `PKIVerifier` still requires that:
+
+- the leaf has the code signing extended key usage, and any other certificate that lists extended key usages allows code signing
+- the leaf allows digital signatures, if it lists key usages
+- the leaf is not a CA certificate
+- the leaf has an email or URI subject alternative name
+- the leaf has Fulcio's issuer extension, if the verification policy checks an identity
+
+See [sigstore-go-v2-signing](../examples/sigstore-go-v2-signing/README.md) for an example of all three functions.
+
 ## Examples
 
 A very basic example of signing with a provided keypair with a signed timestamp:
