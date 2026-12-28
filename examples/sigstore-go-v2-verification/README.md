@@ -12,20 +12,20 @@ The example performs the following steps:
 
 ## Prerequisites
 
-Generate a valid v2.0 bundle using `examples/sigstore-go-transparent-signing` first (producing `bundle.json` and, for key-based signing, `pubkey.pem`).
+Generate a valid v2.0 bundle using `examples/sigstore-go-v2-signing` first (producing `bundle.json` and, for key-based signing, `pubkey.pem`).
 
 ## Running the Example
 
 For verifying with an OIDC identity:
 
 ```bash
-go run ./examples/sigstore-go-transparent-verification --expected-issuer=<issuer> --expected-identity=<identity> bundle.json artifact
+go run ./examples/sigstore-go-v2-verification --expected-issuer=<issuer> --expected-identity=<identity> bundle.json artifact
 ```
 
 For verifying with a public key:
 
 ```bash
-go run ./examples/sigstore-go-transparent-verification --pub-key=pubkey.pem bundle.json artifact
+go run ./examples/sigstore-go-v2-verification --pub-key=pubkey.pem bundle.json artifact
 ```
 
 Pass `--trusted-root=/path/to/trusted_root.json` to verify against a custom or local deployment instead of PQC staging.

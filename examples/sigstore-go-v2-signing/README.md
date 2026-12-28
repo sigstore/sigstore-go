@@ -20,12 +20,12 @@ The example performs the following steps:
 
 2. Sign interactively with OIDC (opens a browser to authenticate, prints the logged issuer/identity, and writes `bundle.json`):
    ```bash
-   go run ./examples/sigstore-go-transparent-signing -o bundle.json artifact
+   go run ./examples/sigstore-go-v2-signing -o bundle.json artifact
    ```
 
    Or sign with a generated ML-DSA-44 keypair instead of OIDC (writing the PEM public key to `pubkey.pem`):
    ```bash
-   go run ./examples/sigstore-go-transparent-signing --pub-key-out=pubkey.pem -o bundle.json artifact
+   go run ./examples/sigstore-go-v2-signing --pub-key-out=pubkey.pem -o bundle.json artifact
    ```
 
    You can also point to a custom or local deployment with `--signing-config` and `--trusted-root`.
@@ -33,8 +33,8 @@ The example performs the following steps:
 3. Verify the resulting bundle with the transparent verification example:
    ```bash
    # For OIDC signing:
-   go run ./examples/sigstore-go-transparent-verification --expected-issuer=<issuer> --expected-identity=<identity> bundle.json artifact
+   go run ./examples/sigstore-go-v2-verification --expected-issuer=<issuer> --expected-identity=<identity> bundle.json artifact
 
    # For keypair signing:
-   go run ./examples/sigstore-go-transparent-verification --pub-key=pubkey.pem bundle.json artifact
+   go run ./examples/sigstore-go-v2-verification --pub-key=pubkey.pem bundle.json artifact
    ```
