@@ -15,10 +15,13 @@
 package verify
 
 import (
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/sigstore/sigstore-go/internal/limits"
+	"github.com/sigstore/sigstore-go/internal/pqc"
 	"github.com/sigstore/sigstore-go/pkg/root"
 )
 
@@ -29,22 +32,23 @@ func VerifySignedTimestamp(entity SignedEntity, trustedMaterial root.TrustedMate
 	if err != nil {
 		return nil, nil, err
 	}
-
-	// limit the number of timestamps to prevent DoS
-	if len(signedTimestamps) > limits.MaxAllowedTimestamps {
-		return nil, nil, fmt.Errorf("too many signed timestamps: %d > %d", len(signedTimestamps), limits.MaxAllowedTimestamps)
-	}
 	sigContent, err := entity.SignatureContent()
 	if err != nil {
 		return nil, nil, err
 	}
+	return verifySignedTimestamps(signedTimestamps, sigContent.Signature(), trustedMaterial.TimestampingAuthorities())
+}
 
-	signatureBytes := sigContent.Signature()
+func verifySignedTimestamps(signedTimestamps [][]byte, signatureBytes []byte, timestampAuthorities []root.TimestampingAuthority) ([]*root.Timestamp, []error, error) {
+	// limit the number of timestamps to prevent DoS
+	if len(signedTimestamps) > limits.MaxAllowedTimestamps {
+		return nil, nil, fmt.Errorf("too many signed timestamps: %d > %d", len(signedTimestamps), limits.MaxAllowedTimestamps)
+	}
 
 	verifiedTimestamps := []*root.Timestamp{}
 	var verificationErrors []error
 	for _, timestamp := range signedTimestamps {
-		verifiedSignedTimestamp, err := verifySignedTimestamp(timestamp, signatureBytes, trustedMaterial)
+		verifiedSignedTimestamp, err := verifySignedTimestamp(timestamp, signatureBytes, timestampAuthorities)
 		if err != nil {
 			verificationErrors = append(verificationErrors, err)
 			continue
@@ -83,15 +87,17 @@ func VerifySignedTimestampWithThreshold(entity SignedEntity, trustedMaterial roo
 	if err != nil {
 		return nil, err
 	}
+	return requireTimestampThreshold(verifiedTimestamps, verificationErrors, threshold)
+}
+
+func requireTimestampThreshold(verifiedTimestamps []*root.Timestamp, verificationErrors []error, threshold int) ([]*root.Timestamp, error) {
 	if len(verifiedTimestamps) < threshold {
 		return nil, fmt.Errorf("threshold not met for verified signed timestamps: %d < %d; error: %w", len(verifiedTimestamps), threshold, errors.Join(verificationErrors...))
 	}
 	return verifiedTimestamps, nil
 }
 
-func verifySignedTimestamp(signedTimestamp []byte, signatureBytes []byte, trustedMaterial root.TrustedMaterial) (*root.Timestamp, error) {
-	timestampAuthorities := trustedMaterial.TimestampingAuthorities()
-
+func verifySignedTimestamp(signedTimestamp []byte, signatureBytes []byte, timestampAuthorities []root.TimestampingAuthority) (*root.Timestamp, error) {
 	var errs []error
 
 	// Iterate through TSA certificate authorities to find one that verifies
@@ -104,6 +110,68 @@ func verifySignedTimestamp(signedTimestamp []byte, signatureBytes []byte, truste
 	}
 
 	return nil, fmt.Errorf("unable to verify signed timestamps: %w", errors.Join(errs...))
+}
+
+// verifyMLDSASignedTimestamps verifies the entity's signed timestamps using only
+// ML-DSA timestamp authorities. It returns an error if fewer than threshold
+// timestamps are verified.
+func verifyMLDSASignedTimestamps(entity SignedTimestampProvider, signatureBytes []byte, trustedMaterial root.TrustedMaterial, threshold int) ([]time.Time, error) {
+	signedTimestamps, err := entity.Timestamps()
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch signed timestamps: %w", err)
+	}
+	timestampAuthorities := mldsaTimestampingAuthorities(trustedMaterial)
+	if len(timestampAuthorities) == 0 {
+		return nil, errors.New("no usable timestamping authorities: trusted material must contain the full certificate chain of a timestamping authority, " +
+			"including its own certificate, and every certificate must use ML-DSA")
+	}
+	verifiedTimestamps, verificationErrors, err := verifySignedTimestamps(signedTimestamps, signatureBytes, timestampAuthorities)
+	if err != nil {
+		return nil, err
+	}
+	verifiedTimestamps, err = requireTimestampThreshold(verifiedTimestamps, verificationErrors, threshold)
+	if err != nil {
+		return nil, err
+	}
+	times := make([]time.Time, 0, len(verifiedTimestamps))
+	for _, ts := range verifiedTimestamps {
+		times = append(times, ts.Time)
+	}
+	return times, nil
+}
+
+// mldsaTimestampingAuthorities returns the trusted timestamp authorities that
+// have an ML-DSA certificate chain. Authorities without a leaf certificate are
+// skipped, because the leaf would then come from the timestamp and might not be
+// ML-DSA.
+func mldsaTimestampingAuthorities(trustedMaterial root.TrustedMaterial) []root.TimestampingAuthority {
+	var authorities []root.TimestampingAuthority
+	for _, authority := range trustedMaterial.TimestampingAuthorities() {
+		if tsa, ok := authority.(*root.SigstoreTimestampingAuthority); ok {
+			if tsa == nil || !isMLDSACertificate(tsa.Root) || !isMLDSACertificate(tsa.Leaf) || !allMLDSACertificates(tsa.Intermediates) {
+				continue
+			}
+		}
+		authorities = append(authorities, authority)
+	}
+	return authorities
+}
+
+func allMLDSACertificates(certs []*x509.Certificate) bool {
+	for _, cert := range certs {
+		if !isMLDSACertificate(cert) {
+			return false
+		}
+	}
+	return true
+}
+
+func isMLDSACertificate(cert *x509.Certificate) bool {
+	if cert == nil {
+		return false
+	}
+	_, err := pqc.ValidatePublicKey(cert.PublicKey)
+	return err == nil
 }
 
 // TODO: remove below deprecated functions before 2.0

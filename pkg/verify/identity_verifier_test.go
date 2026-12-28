@@ -129,19 +129,33 @@ func TestNewKeyVerifier(t *testing.T) {
 	assert.Error(t, err)
 
 	tm := &root.BaseTrustedMaterial{}
-	vDefault, err := NewKeyVerifier(tm)
-	require.NoError(t, err)
-	assert.Equal(t, 0, vDefault.signedTimestampThreshold)
+	_, err = NewKeyVerifier(tm)
+	assert.ErrorContains(t, err, "must specify at least one of")
 
 	_, err = NewKeyVerifier(tm, WithKeySignedTimestamps(0))
 	assert.Error(t, err)
 
-	vTS, err := NewKeyVerifier(tm, WithKeySignedTimestamps(1))
-	require.NoError(t, err)
-	assert.Equal(t, 1, vTS.signedTimestampThreshold)
+	for _, options := range [][]KeyVerifierOption{
+		{WithKeyNoObserverTimestamps(), WithKeySignedTimestamps(1)},
+		{WithKeyNoObserverTimestamps(), WithKeyCurrentTime()},
+	} {
+		_, err = NewKeyVerifier(tm, options...)
+		assert.ErrorContains(t, err, "without any other verifier options")
+	}
 
-	_, err = vTS.Verify(&BaseVerifiableEntity{}, NewPolicy(WithoutArtifactUnsafe(), WithKey()))
-	assert.ErrorIs(t, err, errNotImplemented)
+	for _, options := range [][]KeyVerifierOption{
+		{WithKeySignedTimestamps(1)},
+		{WithKeyCurrentTime()},
+		{WithKeySignedTimestamps(1), WithKeyCurrentTime()},
+		{WithKeyNoObserverTimestamps()},
+	} {
+		v, err := NewKeyVerifier(tm, options...)
+		require.NoError(t, err)
+		_, err = v.Verify(nil, NewPolicy(WithoutArtifactUnsafe(), WithKey()))
+		assert.ErrorContains(t, err, "entity must not be nil")
+		_, err = v.Verify(&BaseVerifiableEntity{}, NewPolicy(WithoutArtifactUnsafe(), WithKey()))
+		assert.ErrorContains(t, err, "entity was not signed with a managed key")
+	}
 }
 
 type stubPubKeyVerifier struct {
@@ -219,10 +233,10 @@ func TestIdentityVerifier_Verify_Success_PublicKey(t *testing.T) {
 	assert.True(t, res.Verified)
 
 	_, err = verifier.Verify(entity, NewPolicy(WithArtifactDigest("sha512", artifactDigest[:]), WithKey()))
-	assert.ErrorContains(t, err, "IdentityVerifier requires sha256 artifact digest algorithm")
+	assert.ErrorContains(t, err, "artifact digest algorithm must be sha256")
 
 	_, err = verifier.Verify(entity, NewPolicy(WithArtifactDigest("sha256", []byte("short")), WithKey()))
-	assert.ErrorContains(t, err, "IdentityVerifier requires a 32-byte sha256 artifact digest")
+	assert.ErrorContains(t, err, "sha256 artifact digest must be 32 bytes")
 
 	// Multi-key TrustedMaterial skips nil, typed-nil, uninitialized, non-ML-DSA, ML-DSA-65,
 	// and non-matching ML-DSA-44 verifiers before verifying with the matching key.

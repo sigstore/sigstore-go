@@ -16,17 +16,20 @@ package verify
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/mldsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
 	in_toto "github.com/in-toto/attestation/go/v1"
 	"github.com/secure-systems-lab/go-securesystemslib/dsse"
+	"github.com/sigstore/sigstore-go/internal/pqc"
 	"github.com/sigstore/sigstore-go/pkg/fulcio/certificate"
 	"github.com/sigstore/sigstore-go/pkg/root"
 	"github.com/sigstore/sigstore/pkg/cryptoutils"
@@ -47,6 +50,8 @@ type IdentityVerificationResult struct {
 	Timestamps       []time.Time
 	Statement        *in_toto.Statement
 	VerifiedIdentity *CertificateIdentity
+	// PublicKey is the trusted key that verified the signature. Only set by KeyVerifier.
+	PublicKey crypto.PublicKey `json:"-"`
 }
 
 // IdentityVerifier verifies transparent signatures logged with an OIDC identity token
@@ -260,13 +265,13 @@ func extractIdentityArtifactDigest(entity VerifiableEntity, policy *PolicyConfig
 	}
 
 	if !policy.RequireArtifact() {
-		return nil, nil, errors.New("IdentityVerifier requires an artifact or artifact digest to be provided")
+		return nil, nil, errors.New("an artifact or artifact digest must be provided")
 	}
 
 	switch {
 	case policy.verifyArtifacts:
 		if len(policy.artifacts) != 1 || policy.artifacts[0] == nil {
-			return nil, nil, errors.New("IdentityVerifier requires exactly one artifact")
+			return nil, nil, errors.New("exactly one artifact must be provided")
 		}
 		hasher := sha256.New()
 		if _, err := io.Copy(hasher, policy.artifacts[0]); err != nil {
@@ -275,13 +280,13 @@ func extractIdentityArtifactDigest(entity VerifiableEntity, policy *PolicyConfig
 		return hasher.Sum(nil), nil, nil
 	case policy.verifyArtifactDigests:
 		if len(policy.artifactDigests) != 1 {
-			return nil, nil, errors.New("IdentityVerifier requires exactly one artifact digest")
+			return nil, nil, errors.New("exactly one artifact digest must be provided")
 		}
 		if strings.ToLower(policy.artifactDigests[0].Algorithm) != "sha256" {
-			return nil, nil, fmt.Errorf("IdentityVerifier requires sha256 artifact digest algorithm, got %s", policy.artifactDigests[0].Algorithm)
+			return nil, nil, fmt.Errorf("artifact digest algorithm must be sha256, got %s", policy.artifactDigests[0].Algorithm)
 		}
 		if len(policy.artifactDigests[0].Digest) != sha256.Size {
-			return nil, nil, fmt.Errorf("IdentityVerifier requires a %d-byte sha256 artifact digest, got %d bytes", sha256.Size, len(policy.artifactDigests[0].Digest))
+			return nil, nil, fmt.Errorf("sha256 artifact digest must be %d bytes, got %d bytes", sha256.Size, len(policy.artifactDigests[0].Digest))
 		}
 		return policy.artifactDigests[0].Digest, nil, nil
 	default:
@@ -415,16 +420,31 @@ func (v *PKIVerifier) Verify(_ VerifiableEntity, _ PolicyBuilder) (*IdentityVeri
 
 // KeyVerifier verifies managed key signatures without a transparency log, with
 // optional RFC 3161 timestamp verification.
+//
+// The bundle doesn't identify which key signed it, so KeyVerifier tries each
+// trusted ML-DSA key. Use root.NewTrustedPublicKeyVerifiers to set the trusted
+// keys.
+//
+// Timestamp authorities are ignored if the trusted material doesn't have their
+// leaf certificate, or has a certificate for them that isn't ML-DSA. This is only
+// checked for root.SigstoreTimestampingAuthority. Custom implementations of
+// root.TimestampingAuthority need to check this themselves.
 type KeyVerifier struct {
 	trustedMaterial          root.TrustedMaterial
 	signedTimestampThreshold int
+	useCurrentTime           bool
+	allowNoTimestamp         bool
 }
 
 // KeyVerifierOption configures a KeyVerifier.
 type KeyVerifierOption func(*KeyVerifier) error
 
-// WithKeySignedTimestamps configures KeyVerifier to require at least threshold
-// RFC 3161 signed timestamps and verify that the signing key was valid at those timestamps.
+// WithKeySignedTimestamps configures KeyVerifier to require RFC 3161 signed
+// timestamps from at least threshold different timestamp authorities, and to
+// verify that the signing key was valid at those timestamps.
+//
+// Use root.TrustedMaterialCollection to combine the trusted keys and timestamp
+// authorities.
 func WithKeySignedTimestamps(threshold int) KeyVerifierOption {
 	return func(v *KeyVerifier) error {
 		if threshold < 1 {
@@ -435,7 +455,30 @@ func WithKeySignedTimestamps(threshold int) KeyVerifierOption {
 	}
 }
 
+// WithKeyCurrentTime configures KeyVerifier to verify that the signing key is
+// valid at the current time. Bundles will stop verifying once the key expires.
+// If you plan to rotate keys, use WithKeySignedTimestamps.
+func WithKeyCurrentTime() KeyVerifierOption {
+	return func(v *KeyVerifier) error {
+		v.useCurrentTime = true
+		return nil
+	}
+}
+
+// WithKeyNoObserverTimestamps configures KeyVerifier to not check signed
+// timestamps or the signing key's validity period. It can't be used with other
+// options.
+func WithKeyNoObserverTimestamps() KeyVerifierOption {
+	return func(v *KeyVerifier) error {
+		v.allowNoTimestamp = true
+		return nil
+	}
+}
+
 // NewKeyVerifier creates a new KeyVerifier backed by the provided TrustedMaterial.
+//
+// You must set WithKeySignedTimestamps, WithKeyCurrentTime or both, unless you
+// set WithKeyNoObserverTimestamps.
 func NewKeyVerifier(trustedMaterial root.TrustedMaterial, options ...KeyVerifierOption) (*KeyVerifier, error) {
 	if trustedMaterial == nil {
 		return nil, errors.New("trustedMaterial must not be nil")
@@ -446,18 +489,125 @@ func NewKeyVerifier(trustedMaterial root.TrustedMaterial, options ...KeyVerifier
 			return nil, err
 		}
 	}
+	checksTime := v.signedTimestampThreshold > 0 || v.useCurrentTime
+	if v.allowNoTimestamp && checksTime {
+		return nil, errors.New("specify WithKeyNoObserverTimestamps() without any other verifier options")
+	}
+	if !v.allowNoTimestamp && !checksTime {
+		return nil, errors.New("when initializing a new KeyVerifier, you must specify at least one of " +
+			"WithKeySignedTimestamps() or WithKeyCurrentTime(), or exclusively specify WithKeyNoObserverTimestamps()")
+	}
 	return v, nil
 }
 
 // Verify verifies a managed-key-signed VerifiableEntity against the provided policy.
-func (v *KeyVerifier) Verify(_ VerifiableEntity, _ PolicyBuilder) (*IdentityVerificationResult, error) {
-	// TODO: Implement managed key verification by:
-	// 1. Extracting the artifact/DSSE digest and optional in-toto statement via extractIdentityArtifactDigest.
-	// 2. When v.signedTimestampThreshold > 0, verifying RFC 3161 signed timestamps against
-	//    v.trustedMaterial.TimestampingAuthorities() via VerifySignedTimestampWithThreshold.
-	// 3. Verifying the artifact/DSSE signature directly against
-	//    v.trustedMaterial.PublicKeyVerifiers() valid at the verified timestamps
-	//    (do not reuse verifyPublicKeySignature, which builds the
-	//    c2sp.org/idleaf-tlog leaf prefix and domain-separated payload).
-	return nil, errNotImplemented
+//
+// The policy must include WithKey or WithoutIdentitiesUnsafe. The result only
+// has timestamps if WithKeySignedTimestamps is set.
+func (v *KeyVerifier) Verify(entity VerifiableEntity, pb PolicyBuilder) (*IdentityVerificationResult, error) {
+	if entity == nil {
+		return nil, errors.New("entity must not be nil")
+	}
+	if !entity.HasPublicKey() {
+		return nil, errors.New("entity was not signed with a managed key")
+	}
+
+	policy, err := pb.BuildConfig()
+	if err != nil {
+		return nil, fmt.Errorf("failed to build policy: %w", err)
+	}
+	if policy.RequireIdentities() {
+		return nil, errors.New("can't verify certificate identities: entity was signed with a public key")
+	}
+	if len(policy.context) > 0 {
+		return nil, errors.New("WithContext is only supported by IdentityVerifier")
+	}
+
+	artifactDigest, envelope, err := extractIdentityArtifactDigest(entity, policy)
+	if err != nil {
+		return nil, err
+	}
+	signature, err := entity.Signature()
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch signature: %w", err)
+	}
+
+	var timestamps []time.Time
+	if v.signedTimestampThreshold > 0 {
+		timestamps, err = verifyMLDSASignedTimestamps(entity, signature, v.trustedMaterial, v.signedTimestampThreshold)
+		if err != nil {
+			return nil, fmt.Errorf("failed to verify signed timestamps: %w", err)
+		}
+	}
+	// The current time isn't a signed timestamp, so it isn't included in the result
+	validityTimes := timestamps
+	if v.useCurrentTime {
+		validityTimes = append(validityTimes, time.Now())
+	}
+
+	message := pqc.SignedMessage([sha256.Size]byte(artifactDigest))
+	publicKey, err := verifyManagedKeySignature(v.trustedMaterial.PublicKeyVerifiers(), message, signature, validityTimes)
+	if err != nil {
+		if errors.Is(err, errKeyOutsideValidityPeriod) && v.signedTimestampThreshold == 0 {
+			if unchecked, tsErr := entity.Timestamps(); tsErr == nil && len(unchecked) > 0 {
+				return nil, fmt.Errorf("%w; the entity has signed timestamps that were not checked, use WithKeySignedTimestamps to verify the key at those times", err)
+			}
+		}
+		return nil, err
+	}
+
+	var statement *in_toto.Statement
+	if envelope != nil {
+		statement, err = verifyDSSEEnvelopeStatement(envelope, policy)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return &IdentityVerificationResult{
+		Verified:   true,
+		Timestamps: timestamps,
+		Statement:  statement,
+		PublicKey:  publicKey,
+	}, nil
+}
+
+var errKeyOutsideValidityPeriod = errors.New("signature matches a trusted public key, but outside of the key's validity period")
+
+// verifyManagedKeySignature verifies the signature with each trusted ML-DSA key
+// until one matches, and returns that key. It must be valid at all of the given
+// times.
+func verifyManagedKeySignature(verifiers []root.TimeConstrainedVerifier, message, signature []byte, times []time.Time) (crypto.PublicKey, error) {
+	var foundKey, outsideValidityPeriod bool
+	for _, verifier := range verifiers {
+		if verifier == nil {
+			continue
+		}
+		pubKey, err := verifier.PublicKey()
+		if err != nil {
+			continue
+		}
+		if _, err := pqc.ValidatePublicKey(pubKey); err != nil {
+			continue
+		}
+		foundKey = true
+		if err := pqc.VerifySignature(pubKey, message, signature); err != nil {
+			continue
+		}
+		// Keep looking, since the key might be listed again with other validity dates
+		if slices.ContainsFunc(times, func(t time.Time) bool { return !verifier.ValidAtTime(t) }) {
+			outsideValidityPeriod = true
+			continue
+		}
+		return pubKey, nil
+	}
+
+	switch {
+	case outsideValidityPeriod:
+		return nil, errKeyOutsideValidityPeriod
+	case !foundKey:
+		return nil, errors.New("no trusted ML-DSA public keys found, supply them with root.NewTrustedPublicKeyVerifiers")
+	default:
+		return nil, errors.New("signature verification failed: no matching trusted public key")
+	}
 }

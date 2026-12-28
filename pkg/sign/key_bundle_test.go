@@ -21,10 +21,14 @@ import (
 	"crypto/sha256"
 	"io"
 	"testing"
+	"time"
 
 	"github.com/secure-systems-lab/go-securesystemslib/dsse"
 	"github.com/sigstore/sigstore-go/internal/pqc"
+	"github.com/sigstore/sigstore-go/internal/pqctest"
 	verifyBundle "github.com/sigstore/sigstore-go/pkg/bundle"
+	"github.com/sigstore/sigstore-go/pkg/root"
+	"github.com/sigstore/sigstore/pkg/signature"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -143,6 +147,55 @@ func TestKeyBundle_Errors(t *testing.T) {
 			b, err := KeyBundle(tc.content, tc.keypair, tc.opts)
 			assert.ErrorContains(t, err, tc.want)
 			assert.Nil(t, b)
+		})
+	}
+}
+
+type tsaMaterial struct {
+	root.BaseTrustedMaterial
+	authorities []root.TimestampingAuthority
+}
+
+func (m *tsaMaterial) TimestampingAuthorities() []root.TimestampingAuthority { return m.authorities }
+
+func TestKeyBundle_TrustedRoot(t *testing.T) {
+	tsa := pqctest.NewTSA(t, "https://tsa.example.com")
+	tsaClient := []*TimestampAuthority{NewTimestampAuthority(&TimestampAuthorityOptions{Transport: tsa})}
+	untrustedTSA := NewTimestampAuthority(&TimestampAuthorityOptions{Transport: pqctest.NewTSA(t, "https://untrusted.example.com")})
+	trustedTSA := &tsaMaterial{authorities: []root.TimestampingAuthority{&tsa.SigstoreTimestampingAuthority}}
+	keypair := newTestMLDSAKeypair(t, mldsa.MLDSA87())
+	trustedKey := func(keypair Keypair) root.TrustedMaterial {
+		verifier, err := signature.LoadDefaultVerifier(keypair.GetPublicKey())
+		require.NoError(t, err)
+		return root.NewTrustedPublicKeyVerifiers(root.NewExpiringKey(verifier, time.Time{}, time.Time{}))
+	}
+
+	for _, tc := range []struct {
+		name    string
+		tsas    []*TimestampAuthority
+		trusted root.TrustedMaterial
+		wantErr string
+	}{
+		{"trusted key", nil, trustedKey(keypair), ""},
+		{"other key", nil, trustedKey(newTestMLDSAKeypair(t, mldsa.MLDSA87())), "no matching trusted public key"},
+		{"trusted key and TSA", tsaClient, root.TrustedMaterialCollection{trustedKey(keypair), trustedTSA}, ""},
+		{"trusted key and untrusted TSA", tsaClient, trustedKey(keypair), "no usable timestamping authorities"},
+		{"one of two TSAs untrusted", []*TimestampAuthority{tsaClient[0], untrustedTSA}, root.TrustedMaterialCollection{trustedKey(keypair), trustedTSA}, "threshold not met"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, content := range []Content{
+				&PlainData{Data: []byte("hello world")},
+				&DSSEData{Data: []byte(`{"_type":"https://in-toto.io/Statement/v1"}`), PayloadType: "application/vnd.in-toto+json"},
+			} {
+				b, err := KeyBundle(content, keypair, KeyBundleOptions{TimestampAuthorities: tc.tsas, TrustedRoot: tc.trusted})
+				if tc.wantErr != "" {
+					assert.ErrorContains(t, err, tc.wantErr)
+					assert.Nil(t, b)
+					continue
+				}
+				require.NoError(t, err)
+				assert.NotNil(t, b)
+			}
 		})
 	}
 }
