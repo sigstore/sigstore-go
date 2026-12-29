@@ -37,7 +37,6 @@ import (
 	"github.com/sigstore/rekor/pkg/client"
 	"github.com/sigstore/rekor/pkg/generated/client/entries"
 	"github.com/sigstore/rekor/pkg/generated/models"
-	"github.com/sigstore/rekor/pkg/pki"
 	"github.com/sigstore/rekor/pkg/tle"
 	"github.com/sigstore/rekor/pkg/types"
 	"github.com/sigstore/rekor/pkg/types/dsse"
@@ -275,7 +274,7 @@ func (r *Rekor) getRekorV1TLE(ctx context.Context, keyOrCertPEM []byte, b *proto
 
 		hexDigest := hex.EncodeToString(messageSignature.MessageDigest.Digest)
 
-		artifactProperties.PKIFormat = string(pki.X509)
+		artifactProperties.PKIFormat = "x509"
 		artifactProperties.SignatureBytes = messageSignature.Signature
 		artifactProperties.ArtifactHash = rekorUtil.PrefixSHA(hexDigest)
 
